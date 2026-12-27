@@ -4,6 +4,7 @@ import base64
 import json
 import re
 from http.client import HTTPException
+from socket import gaierror
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -17,6 +18,18 @@ SHA = re.compile(r"[a-f0-9]{40}")
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class UpstreamError(Rejected):
+    def __init__(self, message, *, http_status=None, unsent=False):
+        super().__init__(message, 502)
+        self.http_status = http_status
+        self.unsent = unsent
+
+    @property
+    def definitely_rejected(self):
+        # Unrecognized statuses and timeout responses can come from an intermediary.
+        return self.unsent or self.http_status in (400, 401, 403, 404, 405, 413, 415, 422, 429)
 
 
 class JsonAPI:
@@ -38,18 +51,28 @@ class JsonAPI:
         request = Request(self.origin + path, headers=self.headers, method=method,
                           data=None if body is None else json.dumps(body).encode())
         try:
-            with self.opener.open(request, timeout=10) as response:
-                raw = response.read(4 * LIMIT + 1)
-            if len(raw) > 4 * LIMIT:
-                raise Rejected("upstream response too large", 502)
-            return json_load(raw)
+            response = self.opener.open(request, timeout=10)
         except HTTPError as error:
             error.close()
             if missing and error.code == 404:
                 return None
-            raise Rejected(f"upstream {method} returned HTTP {error.code}", 502) from None
-        except (URLError, OSError, HTTPException, ValueError, RecursionError):
-            raise Rejected(f"upstream {method} response unavailable", 502) from None
+            raise UpstreamError(f"upstream {method} returned HTTP {error.code}", http_status=error.code) from None
+        except URLError as error:
+            unsent = isinstance(error.reason, (gaierror, ConnectionRefusedError))
+            raise UpstreamError(f"upstream {method} response unavailable", unsent=unsent) from None
+        except (OSError, HTTPException):
+            raise UpstreamError(f"upstream {method} response unavailable") from None
+        try:
+            with response:
+                raw = response.read(4 * LIMIT + 1)
+            if len(raw) > 4 * LIMIT:
+                raise UpstreamError("upstream response too large")
+            data = json_load(raw)
+            if not isinstance(data, (dict, list)):
+                raise ValueError("expected an object or array")
+            return data
+        except (OSError, HTTPException, ValueError, RecursionError):
+            raise UpstreamError(f"upstream {method} response unavailable or invalid") from None
 
 
 class Vela:
@@ -59,6 +82,14 @@ class Vela:
     def check_binding(self, mandate):
         if [self.api.origin, self.tenant, self.agent] != mandate["vela"]:
             raise Rejected("Vela configuration differs from the ticket binding")
+
+    def check_dedicated(self):
+        response = self.api("GET", f"/v1/agents/{self.agent}")
+        agent = object_at(response, "agent") if isinstance(response, dict) else {}
+        if (agent.get("id"), agent.get("tenantId"), agent.get("isolationPolicy")) != (
+            self.agent, self.tenant, "dedicated"
+        ) or agent.get("enabled") is not True:
+            raise Rejected("Vela Agent must be enabled and explicitly dedicated to each aggregate")
 
     def submit(self, ticket, prompt):
         response = self.api("POST", f"/v1/agents/{self.agent}/requests",
@@ -171,12 +202,15 @@ class GitHub:
         return self.api("PATCH", self.path + f"/pulls/{number}", {"title": title})
 
     def verify_pr(self, pr, expected_sha, marker):
+        if not isinstance(pr, dict):
+            raise Rejected("invalid pull request response", 502)
         head, base = object_at(pr, "head"), object_at(pr, "base")
+        body = pr.get("body")
         if (object_at(pr, "user").get("id") != self.mandate["publisher_id"]
                 or head.get("ref") != self.mandate["branch"] or head.get("sha") != expected_sha
                 or base.get("ref") != self.mandate["base"]
                 or any(object_at(ref, "repo").get("id") != self.mandate["repository_id"] for ref in (head, base))
-                or marker not in (pr.get("body") or "").splitlines()
+                or not isinstance(body, str) or marker not in body.splitlines()
                 or type(pr.get("number")) is not int or pr["number"] < 1
                 or pr.get("state") not in ("open", "closed")):
             raise Rejected("pull request identity differs from the ticket")

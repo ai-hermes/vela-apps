@@ -22,6 +22,7 @@ RELATIVE = rf"(?:{NAME}/)*{NAME}\.md"
 DOCUMENT = rf"(?:{NAME}\.md|docs/{RELATIVE})"
 COMMAND = re.compile(rf"/vela repair-link ({DOCUMENT}) ({RELATIVE}) ({RELATIVE})", re.ASCII)
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 
 
 def positive(value):
@@ -228,6 +229,7 @@ def verify_assignment(request, ticket_id, mandate):
 def dispatch(db, vela, ticket_id):
     ticket, mandate = load_ticket(db, ticket_id)
     vela.check_binding(mandate)
+    vela.check_dedicated()
     if ticket["assignment_id"]:
         return ticket["assignment_id"]
     request = vela.submit(ticket_id, ticket["prompt"])
@@ -241,16 +243,21 @@ def read_candidate(vela, ticket, mandate):
     vela.check_binding(mandate)
     if not ticket["assignment_id"]:
         raise Rejected("ticket has no assignment")
+    vela.check_dedicated()
     request = vela.request(ticket["assignment_id"])
     if verify_assignment(request, ticket["id"], mandate) != ticket["assignment_id"]:
         raise Rejected("Vela assignment ID mismatch")
     if request.get("status") != "completed":
         raise Rejected("Vela assignment has no completed answer")
     text = object_at(request, "answer").get("text")
+    candidate = None
     try:
-        candidate = json_load(text) if isinstance(text, str) and len(text) <= 1024 else None
+        if isinstance(text, str) and len(text) <= 1024:
+            text = text.strip()
+            fence = JSON_FENCE.fullmatch(text)
+            candidate = json_load(fence[1] if fence else text)
     except (ValueError, RecursionError):
-        candidate = None
+        pass
     if candidate != mandate["repair"]:
         raise Rejected("candidate diff exceeds the authorized repair")
     return candidate

@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from publisher import publish
-from s0 import LIMIT, Policy, Rejected, database, dispatch, ingest, json_load
+from s0 import LIMIT, Policy, Rejected, database, dispatch, ingest, json_load, load_ticket, read_candidate
 from services import GitHub, JsonAPI, Vela
 
 
@@ -94,7 +94,12 @@ def main():
     serve.add_argument("--port", type=int, default=8081)
     commands.add_parser("tickets")
     commands.add_parser("dispatch").add_argument("ticket")
+    commands.add_parser("check-answer", help="verify the completed Vela answer without GitHub access").add_argument("ticket")
     commands.add_parser("publish").add_argument("ticket")
+    reconcile = commands.add_parser("reconcile", help="verify and record an existing PR without GitHub writes")
+    reconcile.add_argument("ticket")
+    reconcile.add_argument("--reset", action="store_true",
+                           help="clear uncertain creation intent after investigating and confirming no request is in flight")
     args = parser.parse_args()
 
     os.umask(0o077)
@@ -109,17 +114,24 @@ def main():
         return
     if args.command == "tickets":
         with database(db_path) as db:
-            rows = db.execute("SELECT id, assignment_id, pr_number, pr_state FROM ticket ORDER BY rowid")
+            rows = db.execute("SELECT id, assignment_id, pr_attempted, pr_number, pr_state FROM ticket ORDER BY rowid")
             print(json.dumps([dict(row) for row in rows]))
         return
 
-    vela = Vela(JsonAPI(policy.vela_url, credential("S0_VELA_TOKEN")), policy.vela_tenant, policy.vela_agent)
+    vela = None
+    if args.command != "reconcile":
+        vela = Vela(JsonAPI(policy.vela_url, credential("S0_VELA_TOKEN")), policy.vela_tenant, policy.vela_agent)
     with process_lock(db_path), database(db_path) as db:
         if args.command == "dispatch":
             result = {"assignment": dispatch(db, vela, args.ticket)}
+        elif args.command == "check-answer":
+            ticket, mandate = load_ticket(db, args.ticket)
+            result = {"repair": read_candidate(vela, ticket, mandate)}
         else:
             git_api = JsonAPI("https://api.github.com", credential("S0_GITHUB_TOKEN"), github=True)
-            result = publish(db, policy, vela, lambda mandate: GitHub(git_api, mandate), args.ticket)
+            reconcile_only = args.command == "reconcile"
+            result = publish(db, policy, vela, lambda mandate: GitHub(git_api, mandate), args.ticket,
+                             reconcile_only=reconcile_only, reset=reconcile_only and args.reset)
         print(json.dumps(result))
 
 

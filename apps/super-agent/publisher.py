@@ -6,6 +6,7 @@ import re
 from pathlib import PurePosixPath
 
 from s0 import Rejected, json_load, load_ticket, read_candidate
+from services import UpstreamError
 
 
 def inspect_diff(raw, repair):
@@ -63,7 +64,28 @@ def record_pr(db, ticket_id, pr):
     return {"number": pr["number"], "state": state}
 
 
-def publish(db, policy, vela, github_factory, ticket_id):
+def verify_ticket_pr(github, ticket, pr, marker):
+    commit = ticket["commit_sha"]
+    if not commit or not ticket["pr_attempted"] or not ticket["plan"]:
+        raise Rejected("pull request existed before this ticket attempted creation")
+    github.verify_pr(pr, commit, marker)
+    if ticket["pr_number"] and pr["number"] != ticket["pr_number"]:
+        raise Rejected("pull request number differs from the ticket")
+    if pr["state"] == "open":
+        if github.ref(github.mandate["branch"], missing=True) != commit:
+            raise Rejected("ticket branch differs from the inspected commit")
+        github.verify_base_history(json_load(ticket["plan"])["base"], github.ref(github.mandate["base"]))
+
+
+def publication_result(db, ticket_id, mandate, pr):
+    result = record_pr(db, ticket_id, pr)
+    repo_url = "https://github.com/" + mandate["repository"]
+    pr_url = f"{repo_url}/pull/{result['number']}"
+    return {**result, "pr_url": pr_url, "issue_url": f"{repo_url}/issues/{mandate['issue_number']}",
+            "issue_reply": f"Documentation link repair PR: {pr_url}"}
+
+
+def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False, reset=False):
     """Called under the database's process lock, with a publisher-only credential."""
     ticket, mandate = load_ticket(db, ticket_id)
     policy_check(policy, mandate, ticket_id)
@@ -75,37 +97,48 @@ def publish(db, policy, vela, github_factory, ticket_id):
     pr = github.pr(ticket["pr_number"]) if ticket["pr_number"] else github.find_pr()
     commit = ticket["commit_sha"]
     if pr is not None:
-        if not commit or not ticket["pr_attempted"]:
-            raise Rejected("pull request existed before this ticket attempted creation")
-        github.verify_pr(pr, commit, marker)
-        if ticket["pr_number"] and pr["number"] != ticket["pr_number"]:
-            raise Rejected("pull request number differs from the ticket")
-        if pr["state"] == "open":
-            if github.ref(mandate["branch"], missing=True) != commit:
-                raise Rejected("ticket branch differs from the inspected commit")
-            github.verify_base_history(json_load(ticket["plan"])["base"], github.ref(mandate["base"]))
-            if pr.get("title") != title:
-                pr = github.update_title(pr["number"], title)
-                github.verify_pr(pr, commit, marker)
-        return record_pr(db, ticket_id, pr)
+        verify_ticket_pr(github, ticket, pr, marker)
+        if not reconcile_only and pr["state"] == "open" and pr.get("title") != title:
+            pr = github.update_title(pr["number"], title)
+            verify_ticket_pr(github, ticket, pr, marker)
+        return publication_result(db, ticket_id, mandate, pr)
+    if ticket["pr_number"]:
+        raise Rejected("recorded pull request could not be verified")
+    if reconcile_only:
+        if reset and ticket["pr_attempted"]:
+            branch = github.ref(mandate["branch"], missing=True)
+            if branch is not None and branch != commit:
+                raise Rejected("ticket branch has an unexpected commit")
+            if github.find_pr() is not None:
+                raise Rejected("pull request appeared during reset; reconcile again")
+            clear_pr_attempt(db, ticket_id)
+            return {"state": "reset"}
+        return {"state": "uncertain" if ticket["pr_attempted"] else "unpublished"}
     if ticket["pr_attempted"]:
-        raise Rejected("PR creation outcome is uncertain; reconcile again when GitHub shows the PR")
+        raise Rejected("PR creation outcome is uncertain; use reconcile")
 
     branch = github.ref(mandate["branch"], missing=True)
     if branch is not None and branch != commit:
         raise Rejected("ticket branch has an unexpected commit")
-    if not commit:
-        candidate = read_candidate(vela, ticket, mandate)
-        plan, text = prepare_plan(github, candidate)
-        if ticket["plan"] and json_load(ticket["plan"]) != plan:
+    plan = json_load(ticket["plan"]) if ticket["plan"] else None
+    if commit and plan is None:
+        raise Rejected("ticket commit has no inspected plan")
+    stale = plan is not None and github.ref(mandate["base"]) != plan["base"]
+    if stale and branch is not None:
+        raise Rejected("base moved since diff inspection and the ticket branch exists")
+    candidate = read_candidate(vela, ticket, mandate)
+    if not commit or stale:
+        replacement, text = prepare_plan(github, candidate)
+        if plan is not None and not stale and replacement != plan:
             raise Rejected("the previously inspected diff or base changed")
+        if stale and (github.ref(mandate["branch"], missing=True) is not None or github.find_pr() is not None):
+            raise Rejected("cannot replace a stale plan with an existing branch or pull request")
+        plan = replacement
         with db:
-            db.execute("UPDATE ticket SET plan=? WHERE id=?", (json.dumps(plan), ticket_id))
+            db.execute("UPDATE ticket SET plan=?, commit_sha=NULL WHERE id=?", (json.dumps(plan), ticket_id))
         commit = github.prepare_commit(plan, text, ticket_id)
         with db:
             db.execute("UPDATE ticket SET commit_sha=? WHERE id=?", (commit, ticket_id))
-    else:
-        plan = json_load(ticket["plan"])
 
     if github.ref(mandate["base"]) != plan["base"]:
         raise Rejected("base moved since diff inspection")
@@ -115,10 +148,20 @@ def publish(db, policy, vela, github_factory, ticket_id):
     # There is no GitHub PR-create idempotency key. Persist intent before the first attempt.
     with db:
         db.execute("UPDATE ticket SET pr_attempted=1 WHERE id=?", (ticket_id,))
-    pr = github.create_pr(title, f"Documentation link repair requested in issue #{mandate['issue_number']}.\n\n{marker}")
+    try:
+        pr = github.create_pr(title, f"Documentation link repair requested in issue #{mandate['issue_number']}.\n\n{marker}")
+    except UpstreamError as error:
+        if error.definitely_rejected:
+            clear_pr_attempt(db, ticket_id)
+        raise
     github.verify_pr(pr, commit, marker)
     github.verify_base_history(plan["base"], github.ref(mandate["base"]))
-    return record_pr(db, ticket_id, pr)
+    return publication_result(db, ticket_id, mandate, pr)
+
+
+def clear_pr_attempt(db, ticket_id):
+    with db:
+        db.execute("UPDATE ticket SET pr_attempted=0 WHERE id=? AND pr_number IS NULL", (ticket_id,))
 
 
 def check_branch_and_base(github, mandate, plan, commit):

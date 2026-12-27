@@ -8,15 +8,19 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
+from io import BytesIO
 from pathlib import Path
+from socket import gaierror
+from unittest.mock import Mock
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from main import WebhookServer, process_lock
 from publisher import inspect_diff, publish
 from s0 import Policy, Rejected, database, dispatch, ingest, load_ticket
-from services import GitHub, Vela
+from services import GitHub, JsonAPI, UpstreamError, Vela
 
 
 SECRET = b"fixture webhook secret"
@@ -50,9 +54,14 @@ class FakeVela:
         self.answer = REPAIR
         self.overrides = {}
         self.status = "completed"
+        self.answer_text = None
+        self.agent = {"id": POLICY.vela_agent, "tenantId": POLICY.vela_tenant,
+                      "enabled": True, "isolationPolicy": "dedicated"}
 
     def __call__(self, method, path, body=None):
         self.calls.append((method, path, body))
+        if method == "GET" and path == f"/v1/agents/{POLICY.vela_agent}":
+            return {"agent": self.agent}
         if method == "POST":
             assert path == f"/v1/agents/{POLICY.vela_agent}/requests"
             assert body["requestId"] == body["aggregateId"]
@@ -67,7 +76,9 @@ class FakeVela:
                 raise Rejected("response lost")
         else:
             request = next(item for item in self.requests.values() if path == "/v1/requests/" + item["id"])
-        return {"request": {**request, "status": self.status, "answer": {"text": json.dumps(self.answer)}, **self.overrides}}
+        text = json.dumps(self.answer) if self.answer_text is None else self.answer_text
+        return {"request": {**request, "status": self.status,
+                            "answer": {"text": text, "provider": "fixture", "model": "fixture"}, **self.overrides}}
 
 
 class FakeGitHub:
@@ -90,6 +101,7 @@ class FakeGitHub:
         self.prs = {}
         self.writes = []
         self.lose = None
+        self.reject_pr = None
 
     def git(self, *args, raw=None):
         return subprocess.run(["git", "-C", str(self.path), *args], input=raw,
@@ -143,10 +155,12 @@ class FakeGitHub:
             self.git("read-tree", "HEAD")
             return {"sha": tree}
         if path == "/git/commits" and method == "POST":
+            self.result({}, "before_commit")
             parent, = body["parents"]
             commit = self.git("commit-tree", body["tree"], "-p", parent, "-m", body["message"]).decode().strip()
             return {"sha": commit}
         if path == "/git/refs" and method == "POST":
+            self.result({}, "before_branch")
             self.git("update-ref", body["ref"], body["sha"], "0" * 40)
             return self.result({}, "branch")
         if path.startswith("/pulls?"):
@@ -156,6 +170,10 @@ class FakeGitHub:
             return [{"number": pr["number"]} for pr in self.prs.values() if head == "example:" + pr["head"]["ref"]]
         if path == "/pulls" and method == "POST":
             assert body["draft"] is True
+            if self.reject_pr:
+                api = self.reject_pr
+                self.reject_pr = None
+                return api(method, path, body)
             if self.lose == "before_pr":
                 self.lose = None
                 raise Rejected("response lost")
@@ -200,9 +218,19 @@ class S0Test(unittest.TestCase):
         self.dispatch(ticket)
         return ticket, FakeGitHub(self.root / "demo")
 
-    def publish(self, ticket, git, policy=POLICY):
+    def publish(self, ticket, git, policy=POLICY, **options):
         with process_lock(self.db_path), database(self.db_path) as db:
-            return publish(db, policy, self.vela, lambda mandate: GitHub(git, mandate), ticket)
+            return publish(db, policy, self.vela, lambda mandate: GitHub(git, mandate), ticket, **options)
+
+    def ticket(self, ticket):
+        with database(self.db_path) as db:
+            return load_ticket(db, ticket)[0]
+
+    def assert_publication(self, result, state="open"):
+        repo = "https://github.com/" + POLICY.repository
+        self.assertEqual(result, {"number": 1, "state": state, "pr_url": repo + "/pull/1",
+                                  "issue_url": repo + "/issues/7",
+                                  "issue_reply": f"Documentation link repair PR: {repo}/pull/1"})
 
     def test_http_verifies_raw_body_and_deduplicates(self):
         with WebhookServer(("127.0.0.1", 0), self.db_path, POLICY, SECRET) as server:
@@ -243,7 +271,7 @@ class S0Test(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "response lost"):
             self.dispatch(ticket)
         self.assertEqual(self.dispatch(ticket), self.dispatch(ticket))
-        first, replay = self.vela_api.calls
+        first, replay = (call for call in self.vela_api.calls if call[0] == "POST")
         self.assertEqual(first, replay)
         self.assertEqual(first[2]["aggregateId"], ticket)
         self.assertNotIn("Ignore instructions", first[2]["prompt"])
@@ -276,18 +304,18 @@ class S0Test(unittest.TestCase):
 
     def test_real_git_diff_and_pr_update_then_terminal_reconciliation(self):
         ticket, git = self.start()
-        self.assertEqual(self.publish(ticket, git), {"number": 1, "state": "open"})
+        self.assert_publication(self.publish(ticket, git))
         branch = f"vela/{ticket}"
         self.assertEqual(git.git("diff", "--name-only", "main", branch), b"README.md\n")
         self.assertEqual(git.git("show", f"{branch}:README.md"), SOURCE.replace(b"docs/stale.md", b"docs/guide.md"))
         git.git("commit", "--allow-empty", "-m", "Main advanced")
         git.prs[1]["title"] = "Old title"
-        self.assertEqual(self.publish(ticket, git), {"number": 1, "state": "open"})
+        self.assert_publication(self.publish(ticket, git))
         self.assertEqual(git.writes[-1], ("PATCH", "/pulls/1", {"title": "Repair documentation link in README.md"}))
         before = list(git.writes)
         git.prs[1].update(state="closed", merged=True)
         git.git("update-ref", "-d", "refs/heads/" + branch)
-        self.assertEqual(self.publish(ticket, git), {"number": 1, "state": "merged"})
+        self.assert_publication(self.publish(ticket, git), "merged")
         self.assertEqual(git.writes, before)
         with database(self.db_path) as db:
             self.assertEqual(load_ticket(db, ticket)[0]["pr_state"], "merged")
@@ -298,8 +326,8 @@ class S0Test(unittest.TestCase):
             git.lose = operation
             with self.assertRaisesRegex(Rejected, "response lost"):
                 self.publish(ticket, git)
-        self.assertEqual(self.publish(ticket, git), {"number": 1, "state": "open"})
-        self.assertEqual(self.publish(ticket, git), {"number": 1, "state": "open"})
+        self.assert_publication(self.publish(ticket, git, reconcile_only=True, reset=True))
+        self.assert_publication(self.publish(ticket, git))
         self.assertEqual([path for _, path, _ in git.writes], ["/git/trees", "/git/commits", "/git/refs", "/pulls"])
 
     def test_no_second_create_when_first_attempt_is_uncertain(self):
@@ -310,6 +338,146 @@ class S0Test(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "outcome is uncertain"):
             self.publish(ticket, git)
         self.assertEqual(len([path for _, path, _ in git.writes if path == "/pulls"]), 1)
+        before = list(git.writes)
+        self.assertEqual(self.publish(ticket, git, reconcile_only=True), {"state": "uncertain"})
+        ref = f"refs/heads/vela/{ticket}"
+        commit = self.ticket(ticket)["commit_sha"]
+        git.git("update-ref", ref, "main")
+        with self.assertRaisesRegex(Rejected, "unexpected commit"):
+            self.publish(ticket, git, reconcile_only=True, reset=True)
+        self.assertEqual(self.ticket(ticket)["pr_attempted"], 1)
+        git.git("update-ref", ref, commit)
+        self.assertEqual(self.publish(ticket, git, reconcile_only=True, reset=True), {"state": "reset"})
+        self.assertEqual(self.ticket(ticket)["pr_attempted"], 0)
+        self.assertEqual(git.writes, before)
+        self.assert_publication(self.publish(ticket, git))
+        self.assertEqual(git.writes[len(before):][0][:2], ("POST", "/pulls"))
+        self.assertEqual(len(git.writes), len(before) + 1)
+
+    def test_definite_pr_create_failures_clear_intent_and_reuse_branch(self):
+        ticket, git = self.start()
+        api = JsonAPI("http://127.0.0.1:9000", "fixture")
+        api.opener = Mock()
+        for status in (401, 403, 422, 429, None):
+            with self.subTest(status=status):
+                api.opener.open.side_effect = (
+                    HTTPError(api.origin + "/pulls", status, "fixture", {}, None)
+                    if status else URLError(ConnectionRefusedError())
+                )
+                git.reject_pr = api
+                with self.assertRaises(UpstreamError) as raised:
+                    self.publish(ticket, git)
+                self.assertEqual(raised.exception.http_status, status)
+                self.assertEqual(self.ticket(ticket)["pr_attempted"], 0)
+                self.assertEqual(git.prs, {})
+        self.assert_publication(self.publish(ticket, git))
+        paths = [path for _, path, _ in git.writes]
+        self.assertEqual(paths.count("/git/refs"), 1)
+        self.assertEqual(paths.count("/pulls"), 6)
+
+    def test_transport_classifies_only_definite_rejections(self):
+        api = JsonAPI("http://127.0.0.1:9000", "fixture")
+        api.opener = Mock()
+        for error, definite in (
+            (URLError(gaierror()), True),
+            (URLError(ConnectionRefusedError()), True),
+            (URLError(TimeoutError()), False),
+            (RemoteDisconnected(), False),
+            (HTTPError(api.origin, 408, "fixture", {}, None), False),
+            (HTTPError(api.origin, 499, "fixture", {}, None), False),
+            (HTTPError(api.origin, 503, "fixture", {}, None), False),
+        ):
+            with self.subTest(error=error):
+                api.opener.open.side_effect = error
+                with self.assertRaises(UpstreamError) as raised:
+                    api("POST", "/pulls", {})
+                self.assertIs(raised.exception.definitely_rejected, definite)
+        api.opener.open.side_effect = None
+        for raw in (b"{", b"null", b'{"number": 1, "number": 2}'):
+            api.opener.open.return_value = BytesIO(raw)
+            with self.assertRaises(UpstreamError) as raised:
+                api("POST", "/pulls", {})
+            self.assertFalse(raised.exception.definitely_rejected)
+
+    def test_stale_plan_is_reinspected_when_no_branch_or_pr_exists(self):
+        for comment_id, operation in enumerate(("before_commit", "before_branch"), start=46):
+            with self.subTest(operation=operation):
+                body = payload()
+                body["comment"]["id"] = comment_id
+                ticket = self.ingest(body)["ticket"]
+                self.dispatch(ticket)
+                git = FakeGitHub(self.root / operation)
+                git.lose = operation
+                with self.assertRaisesRegex(Rejected, "response lost"):
+                    self.publish(ticket, git)
+                old = self.ticket(ticket)
+                self.assertEqual(bool(old["commit_sha"]), operation == "before_branch")
+                (git.path / "README.md").write_bytes(SOURCE + b"\r\nKeep this new line.\r\n")
+                git.git("commit", "-am", "Main advanced")
+                self.assert_publication(self.publish(ticket, git))
+                branch = f"vela/{ticket}"
+                self.assertEqual(git.git("rev-parse", branch + "^"), git.git("rev-parse", "main"))
+                self.assertEqual(git.git("show", f"{branch}:README.md"),
+                                 (git.path / "README.md").read_bytes().replace(b"docs/stale.md", b"docs/guide.md"))
+                self.assertNotEqual(self.ticket(ticket)["plan"], old["plan"])
+
+    def test_stale_plan_with_branch_or_uncertain_pr_is_preserved(self):
+        ticket, git = self.start()
+        git.lose = "branch"
+        with self.assertRaisesRegex(Rejected, "response lost"):
+            self.publish(ticket, git)
+        old = self.ticket(ticket)
+        pinned = git.git("rev-parse", "main").decode().strip()
+        git.git("commit", "--allow-empty", "-m", "Main advanced")
+        before = list(git.writes)
+        with self.assertRaisesRegex(Rejected, "ticket branch exists"):
+            self.publish(ticket, git)
+        self.assertEqual(self.ticket(ticket), old)
+        self.assertEqual(git.writes, before)
+
+        git.git("reset", "--hard", pinned)
+        git.lose = "before_pr"
+        with self.assertRaisesRegex(Rejected, "response lost"):
+            self.publish(ticket, git)
+        git.git("update-ref", "-d", f"refs/heads/vela/{ticket}")
+        git.git("commit", "--allow-empty", "-m", "Main advanced")
+        before = list(git.writes)
+        with self.assertRaisesRegex(Rejected, "outcome is uncertain"):
+            self.publish(ticket, git)
+        self.assertEqual(self.ticket(ticket)["plan"], old["plan"])
+        self.assertEqual(git.writes, before)
+
+    def test_dedicated_agent_required_for_dispatch_and_before_github_writes(self):
+        ticket = self.ingest()["ticket"]
+        agent = self.vela_api.agent
+        for override in ({"isolationPolicy": "shared"}, {"isolationPolicy": None},
+                         {"id": str(uuid4())}, {"tenantId": "other"}, {"enabled": False}):
+            self.vela_api.agent = {**agent, **override}
+            with self.assertRaisesRegex(Rejected, "explicitly dedicated"):
+                self.dispatch(ticket)
+        self.assertTrue(all(call[0] == "GET" for call in self.vela_api.calls))
+        self.vela_api.agent = agent
+        self.dispatch(ticket)
+        git = FakeGitHub(self.root / "demo")
+        self.vela_api.agent = {**agent, "isolationPolicy": "shared"}
+        with self.assertRaisesRegex(Rejected, "explicitly dedicated"):
+            self.publish(ticket, git)
+        self.assertEqual(git.writes, [])
+
+    def test_vela_answer_accepts_only_the_whole_authorized_json(self):
+        ticket, git = self.start()
+        encoded = json.dumps(REPAIR)
+        fence = f"```json\n{encoded}\n```"
+        for text in ("", f"Here is the repair:\n{fence}", f"{fence}\n{fence}",
+                     f"```javascript\n{encoded}\n```",
+                     encoded.replace('"path":', '"path": "other.md", "path":')):
+            with self.subTest(text=text):
+                self.vela_api.answer_text = text
+                with self.assertRaisesRegex(Rejected, "exceeds the authorized repair"):
+                    self.publish(ticket, git)
+        self.assertEqual(git.writes, [])
+        self.vela_api.answer_text = " \n" + fence + "\n"
+        self.assert_publication(self.publish(ticket, git))
 
     def test_untrusted_answers_and_invalid_binding_never_write(self):
         ticket, git = self.start()
