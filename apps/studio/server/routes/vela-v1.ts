@@ -26,10 +26,11 @@ const REQUEST_FIELDS = ['prompt', 'aggregateId', 'requestId'] as const;
 interface VelaRequestDetail {
   request: {
     id: string;
+    tenantId: string;
     aggregateId: string;
     agentId: string;
     status: string;
-    producedArtifacts?: Array<{ artifact: { id: string; state: string }; ref: { uri: string } }>;
+    producedArtifacts?: Array<{ artifact: { id: string; tenantId?: string; state: string; mediaType?: string; digest?: string; expiresAt?: string }; ref: { uri: string } }>;
     [key: string]: unknown;
   };
 }

@@ -42,7 +42,7 @@ STUDIO_TEST_DATABASE_URL=postgresql://vela:local-vela-only@127.0.0.1:55440/vela 
 
 镜像发布、Kubernetes 部署和旧镜像切换见 [部署指南](deploy/kubernetes/README.md)。
 
-`apps/studio/Dockerfile` 是一个多阶段镜像，构建上下文是仓库根目录：build 阶段按根 `pnpm-lock.yaml` 安装依赖并 `vite build` 产出 `dist/`，再用 `pnpm deploy --prod` 生成只含生产依赖的 `node_modules`；runtime 阶段只带该 `node_modules`、`server/`（含 `server/migrations/**`）、`dist/` 与 `package.json`，以非 root 的 `node` 用户启动。
+`apps/studio/Dockerfile` 是一个多阶段镜像，构建上下文是仓库根目录：build 阶段按根 `pnpm-lock.yaml` 安装依赖并 `vite build` 产出 `dist/`，再用 `pnpm deploy --prod` 生成只含生产依赖的 `node_modules`；runtime 阶段只带该 `node_modules`、`server/`（含 `server/migrations/**`）、`shared/`、`dist/` 与 `package.json`，以非 root 的 `node` 用户启动。
 
 从仓库根目录构建，用容器可达的 PostgreSQL 和 Vela 地址替换示例地址：
 
@@ -173,3 +173,7 @@ test/                       # markdown / sse-parser / vela / cron / server（BFF
 ## 数据规则
 
 生产代码只访问 Vela 控制面和 Studio BFF。未登录、空数据、网络错误分别显示对应状态。启动仅执行数据库迁移，不插入业务数据。测试数据仅位于 `test/fixtures/`，不会被前端或服务端入口导入。已经存在数据库中的示例记录不会自动删除，需要单独核对后清理。
+
+## Docs 编辑 PoC
+
+使用合成数据在本机验证 OIDC 用户从产出卡片打开文档、保存选区评论并发回原会话。运行步骤、当前支持范围和上游限制见 [Open Artifacts Docs PoC](poc/open-artifacts/README.md)。

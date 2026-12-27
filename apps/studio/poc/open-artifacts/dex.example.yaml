@@ -1,0 +1,20 @@
+issuer: http://127.0.0.1:15556/dex
+storage:
+  type: memory
+web:
+  http: 0.0.0.0:5556
+staticClients:
+  - id: studio-docs-poc
+    name: Studio Docs PoC
+    secret: synthetic-dex-client
+    redirectURIs: [http://127.0.0.1:28787/api/auth/oidc/callback]
+enablePasswordDB: true
+staticPasswords:
+  - email: alice@example.test
+    hash: ALICE_HASH
+    username: Alice
+    userID: alice
+  - email: bob@example.test
+    hash: BOB_HASH
+    username: Bob
+    userID: bob

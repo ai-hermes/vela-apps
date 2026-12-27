@@ -13,6 +13,7 @@ RUN pnpm install --frozen-lockfile --filter vela-studio --ignore-scripts
 COPY apps/studio/index.html apps/studio/vite.config.ts apps/studio/postcss.config.js ./apps/studio/
 COPY apps/studio/src ./apps/studio/src
 COPY apps/studio/server ./apps/studio/server
+COPY apps/studio/shared ./apps/studio/shared
 RUN pnpm --filter vela-studio run build \
  && pnpm --filter vela-studio deploy --prod --ignore-scripts /prod
 
@@ -28,6 +29,7 @@ ENV NODE_ENV=production \
 WORKDIR /app
 COPY --from=build --chown=node:node /prod/node_modules ./node_modules
 COPY --from=build --chown=node:node /repo/apps/studio/server ./server
+COPY --from=build --chown=node:node /repo/apps/studio/shared ./shared
 COPY --from=build --chown=node:node /repo/apps/studio/dist ./dist
 COPY --from=build --chown=node:node /repo/apps/studio/package.json ./package.json
 USER node

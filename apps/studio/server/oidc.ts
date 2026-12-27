@@ -30,6 +30,10 @@ const loopback = (url: URL) => ['localhost', '127.0.0.1', '[::1]'].includes(url.
 function cookie(req: IncomingMessage, name: string): string {
   return (req.headers.cookie ?? '').split(';').map((part) => part.trim()).find((part) => part.startsWith(`${name}=`))?.slice(name.length + 1) ?? '';
 }
+export function oidcSessionHash(req: IncomingMessage): string {
+  return hash(cookie(req, SESSION));
+}
+
 export function allowedIdentity(claims: {email?: unknown; email_verified?: unknown; groups?: unknown}, options: Pick<OidcOptions, 'allowedEmails' | 'allowedGroups'>): boolean {
   const email = typeof claims.email === 'string' ? claims.email.toLowerCase() : '';
   const groups = Array.isArray(claims.groups) ? claims.groups.filter((value): value is string => typeof value === 'string') : [];
@@ -58,7 +62,7 @@ export function createOidc(db: Db, options: OidcOptions) {
     const value = cookie(req, SESSION);
     if (!value) return null;
     const row = await db.one<{subject: string; display_name: string; email: string | null; tenant_id: string; csrf_token: string; expires_at: Date}>(
-      'SELECT * FROM oidc_sessions WHERE token_hash=$1 AND expires_at > now()', [hash(value)]);
+      'SELECT * FROM oidc_sessions WHERE token_hash=$1 AND expires_at > now()', [oidcSessionHash(req)]);
     return row ? {subject: row.subject, displayName: row.display_name, email: row.email ?? undefined,
       tenantId: row.tenant_id, csrfToken: row.csrf_token, expiresAt: row.expires_at.toISOString()} : null;
   };
@@ -95,9 +99,13 @@ export function createOidc(db: Db, options: OidcOptions) {
       if (!claims || !allowedIdentity({email: claims.email, email_verified: claims.email_verified, groups: claims.groups}, options)) throw new HttpError(403, 'account is not allowed to access Studio');
       const value = token(), csrf = token();
       const expiry = new Date(Date.now() + 8 * 60 * 60 * 1000);
-      await db.query('INSERT INTO oidc_sessions(token_hash,subject,issuer,display_name,email,tenant_id,csrf_token,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
-        [hash(value), claims.sub, issuer.href.replace(/\/$/, ''), typeof claims.name === 'string' ? claims.name : claims.sub,
-          typeof claims.email === 'string' ? claims.email : null, options.tenantId, csrf, expiry.toISOString()]);
+      await db.transaction(async (client) => {
+        // A browser replacing its login also loses capabilities bound to the prior session.
+        if (cookie(req, SESSION)) await client.query('DELETE FROM oidc_sessions WHERE token_hash=$1', [oidcSessionHash(req)]);
+        await client.query('INSERT INTO oidc_sessions(token_hash,subject,issuer,display_name,email,tenant_id,csrf_token,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
+          [hash(value), claims.sub, issuer.href.replace(/\/$/, ''), typeof claims.name === 'string' ? claims.name : claims.sub,
+            typeof claims.email === 'string' ? claims.email : null, options.tenantId, csrf, expiry.toISOString()]);
+      });
       res.setHeader('Set-Cookie', [`${FLOW}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`,
         `${SESSION}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800${secure ? '; Secure' : ''}`]);
       res.writeHead(302, {Location: '/', 'Cache-Control': 'no-store'}); res.end(); return true;

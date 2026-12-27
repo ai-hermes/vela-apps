@@ -10,11 +10,13 @@ import { artifactRoutes } from './routes/artifacts.ts';
 import { skillRoutes } from './routes/skills.ts';
 import { templateRoutes } from './routes/templates.ts';
 import { velaV1Routes } from './routes/vela-v1.ts';
+import { docsEditorAccess, docsRoutes, type DocsPoc } from './routes/docs-poc.ts';
 import { createStaticHandler, type StaticHandler } from './static.ts';
 
 export interface AppOptions {
   db: Db;
   oidc?: StudioOidc;
+  docsPoc?: DocsPoc;
   /** Vela 控制面地址 */
   velaBase: string;
   /** 服务端 tenant key（定时任务自动触发时使用） */
@@ -61,6 +63,7 @@ function assertTenantCsrf(req: IncomingMessage, tenant: Tenant): void {
  * `/console`、`/api/console` 作为改名前的旧路径继续可用（兼容别名）。
  */
 export function createApp(options: AppOptions) {
+  const docsPoc = options.oidc ? options.docsPoc : undefined;
   const configuredMax = Number(process.env.VELA_PROXY_MAX_BYTES ?? '');
   const vela: VelaContext = {
     base: options.velaBase.replace(/\/+$/, ''),
@@ -68,6 +71,7 @@ export function createApp(options: AppOptions) {
     fetchImpl: options.fetchImpl ?? fetch,
     maxProxyBytes: Number.isFinite(configuredMax) && configuredMax > 0 ? configuredMax : undefined,
   };
+  const docsVela: VelaContext = { ...vela, fetchImpl: (input, init) => vela.fetchImpl(input, { ...init, redirect: 'error' }) };
   const now = options.now ?? (() => new Date());
   const staticHandler: StaticHandler | null = options.staticDir
     ? createStaticHandler(options.staticDir)
@@ -82,6 +86,7 @@ export function createApp(options: AppOptions) {
         sendJson(res, 200, {
           status: 'ok',
           schema: options.db.schema,
+          ...(docsPoc ? { docsPoc: true } : {}),
           vela: { base: vela.base, reachable: await velaReachable(vela) },
         });
         return;
@@ -89,6 +94,11 @@ export function createApp(options: AppOptions) {
 
       // 静态 SPA 在 OIDC 鉴权之前：SPA 外壳与 assets 必须能匿名加载。
       if (staticHandler && isStaticCandidate(path) && (await staticHandler(req, res, path))) return;
+
+      if (path === '/api/studio/docs-editor-access') {
+        await docsEditorAccess({ db: options.db, vela: docsVela, now, tenant: null }, docsPoc, req, res);
+        return;
+      }
 
       let oidcUser: StudioIdentity | null = null;
       if (options.oidc) {
@@ -123,6 +133,10 @@ export function createApp(options: AppOptions) {
       const segments = path.split('/').filter(Boolean);
       const [resource, ...rest] = segments;
       if (!resource) throw new HttpError(404, 'not found');
+      if (resource === 'docs-poc') {
+        await docsRoutes({ db: options.db, vela: docsVela, now, tenant: oidcUser, ownerSubject: oidcUser?.subject }, docsPoc, req, res, rest);
+        return;
+      }
 
       const cookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined;
       const csrfToken =
