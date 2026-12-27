@@ -93,8 +93,10 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
   }
   const editorId = 'art_synthetic1234';
   let imports = 0;
-  const firstImportStarted = Promise.withResolvers<void>();
-  const finishFirstImport = Promise.withResolvers<void>();
+  let signalImportStarted!: () => void;
+  let finishFirstImport!: () => void;
+  const firstImportStarted = new Promise<void>((resolve) => { signalImportStarted = resolve; });
+  const firstImportMayFinish = new Promise<void>((resolve) => { finishFirstImport = resolve; });
   const editor = createServer(async (req, res) => {
     assert.equal(req.headers['x-vela-docs-service'], secret);
     assert.equal(req.headers.cookie, undefined);
@@ -105,8 +107,8 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
       assert.deepEqual(Buffer.concat(buffers), original);
       imports++;
       if (imports === 1) {
-        firstImportStarted.resolve();
-        await finishFirstImport.promise;
+        signalImportStarted();
+        await firstImportMayFinish;
         res.end(JSON.stringify({ id: editorId, type: 'docs' }));
       } else if (imports === 2) {
         res.writeHead(503).end();
@@ -158,13 +160,13 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
   const firstLaunch = call(`${path}/launch`, 'POST', 'alice');
   const otherLaunch = call(`${path}/launch`, 'POST', 'alice', undefined, otherStudio.studioOrigin, otherStudio.studioOrigin);
   try {
-    await firstImportStarted.promise;
+    await firstImportStarted;
     const result = await fetch(`${studio.studioOrigin}${path}/receipts`, {
       headers: { cookie: 'studio_session=alice' }, signal: AbortSignal.timeout(2000),
     });
     assert.equal(result.status, 404);
   } finally {
-    finishFirstImport.resolve();
+    finishFirstImport();
   }
   const launches = await Promise.all([firstLaunch, otherLaunch]);
   assert.deepEqual(launches.map(({ status }) => status), [200, 200]);
