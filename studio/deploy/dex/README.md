@@ -7,25 +7,33 @@ The BFF validates state, nonce and ID tokens. Browser-bound login flows expire a
 
 ## Local instance
 
-The configured development Dex is available at http://localhost:5556/dex and Studio
-at http://localhost:5175. Dex uses its own persisted development identity database;
-Studio business data remains in PostgreSQL. This is an isolated local login account,
-not a connection to a company identity provider.
+Run a local Dex instance using the [Dex setup guide](https://dexidp.io/docs/getting-started/). Configure a confidential static client with the redirect URI `http://localhost:5174/api/auth/oidc/callback` and a development account or connector. Start PostgreSQL and install Studio dependencies as described in [Studio's local setup](../../README.md#运行).
 
-Local credentials are in `deploy/dex/credentials.local.json`. Read that file locally;
-do not commit or publish it. Dex config is in `deploy/dex/config.local.json`; BFF and
-Vite settings are in `.env.oidc.local`. These files are ignored by git.
+From `studio/`, create `.env.oidc.local` with your local settings:
 
-Start BFF and Vite from `studio/`:
+```dotenv
+STUDIO_AUTH_MODE=oidc
+STUDIO_OIDC_ISSUER=http://localhost:5556/dex
+STUDIO_OIDC_CLIENT_ID=vela-studio
+STUDIO_OIDC_CLIENT_SECRET=replace-with-local-client-secret
+STUDIO_PUBLIC_URL=http://localhost:5174
+STUDIO_OIDC_ALLOW_HTTP_LOOPBACK=true
+STUDIO_OIDC_ALLOWED_EMAILS=dev@example.com
+STUDIO_VELA_TENANT_ID=vela
+VELA_TENANT_KEY=replace-with-vela-tenant-key
+VELA_CONTROL_URL=http://127.0.0.1:8080
+```
+
+Match the Dex issuer, client ID and secret to your Dex configuration. Use the email or group you configured for local admission and a key for the configured Vela tenant. Keep `.env.oidc.local` and any Dex `*.local.json` files local.
+
+Start the BFF and Vite in separate terminals from `studio/`:
 
 ```sh
 node --env-file=.env.oidc.local server/index.ts
-node --env-file=.env.oidc.local node_modules/vite/bin/vite.js --port 5175 --strictPort
+STUDIO_AUTH_MODE=oidc npm run dev -- --port 5174 --strictPort
 ```
 
-Restart the development identity provider with `docker start vela-studio-dex`.
-The container is bound only to loopback and stores its database in the
-`vela-studio-dex-data` Docker volume. Its image is pinned to the v2.42.0 digest.
+Open `http://localhost:5174`.
 
 ## New deployment
 
@@ -49,7 +57,7 @@ In the Kubernetes deployment these settings are injected at runtime rather than
 baked into the image: the non-secret keys (issuer, client id, public URL, auth
 mode, allowed emails/groups) go in the `studio-bundle` ConfigMap (flat JSON env
 map), while `STUDIO_OIDC_CLIENT_SECRET` and `VELA_TENANT_KEY` stay in Secret
-`studio-secrets`. See `../kubernetes/README.md`.
+`studio-secrets`. See the [Kubernetes deployment guide](../kubernetes/README.md).
 
 Admission requires an email or group match; empty lists deny everyone. Admitted
 users still land in the **same** Vela tenant (one server-side `VELA_TENANT_KEY`),
@@ -92,11 +100,6 @@ and verify isolation against the running cluster Dex:
 
 Backend tests covering this isolation run with
 `STUDIO_TEST_DATABASE_URL=postgresql://... npm test` (see `test/server/ownership.test.ts`).
-Local loopback Dex is for development only and uses the test password database in
-`deploy/dex/credentials.local.json` (never commit it); production must use a real
-organization identity connector.
-
 Logout revokes the Studio session only. It does not sign the user out of Dex or an
 upstream identity provider; a subsequent login may use that provider's existing
-SSO session. Configure the upstream connector in Dex to use a real organization
-identity source. Do not use the local test password database for production.
+SSO session. Configure the upstream connector in Dex to use your organization’s identity source.

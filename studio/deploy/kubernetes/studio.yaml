@@ -198,7 +198,7 @@ spec:
           # Placeholder: CI/operator replaces this with the ghcr digest or
           # renders the manifest with scripts/image_refs.py using
           # IMAGE_REGISTRY/IMAGE_PREFIX.
-          image: ghcr.io/ai-hermes/vela-studio:main
+          image: ghcr.io/ai-hermes/vela-apps-studio:main
           imagePullPolicy: Always
           envFrom:
             # STUDIO_DB_SCHEMA, VELA_CONTROL_URL, VELA_TENANT_ID,

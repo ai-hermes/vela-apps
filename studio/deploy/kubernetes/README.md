@@ -15,29 +15,23 @@ Files:
 | `studio-secrets.example.yaml` | Template for Secret `studio-secrets` (`pg-password`, `vela-tenant-key`, optional `STUDIO_OIDC_CLIENT_SECRET`). Documentation only — never commit real values. |
 | `studio-bundle.example.yaml` | Optional third-party bundle overlay (OIDC/Dex, control-plane address, tenant). Same ConfigMap name as the `{}` placeholder in `studio.yaml`. |
 
-Prerequisite: the control-plane is deployed in `vela-control-plane` with
-Service `control-plane:8080` (`control-plane/deploy/kubernetes/control-plane.yaml`).
+The default targets the [Vela control-plane deployment](https://github.com/ai-hermes/vela/tree/main/control-plane/deploy/kubernetes) and its `control-plane:8080` Service in `vela-control-plane`. To use another Vela endpoint, set `VELA_CONTROL_URL` in `studio-config` and allow the endpoint through `allow-studio-egress`. The browser continues to use the Studio origin.
 
 ## Deploy
 
-1. **Image.** CI builds/pushes `ghcr.io/ai-hermes/vela-studio` from the `studio`
-   entry in the `images` matrix (`.github/workflows/ci.yml`): pull requests only
-   build, `main`/manual runs push `sha-*`, branch, and `latest` tags.
-   `studio.yaml` ships canonical images: `postgres:18-alpine@sha256:...` for
-   Studio's PostgreSQL and the placeholder `ghcr.io/ai-hermes/vela-studio:main`
-   with `imagePullPolicy: Always` for Studio. Mirror them to your registry and
-   render with a registry/prefix before applying (or set the image after apply):
+Run the commands from `studio/deploy/kubernetes/`.
+
+1. **Image.** The [Studio workflow](../../../.github/workflows/studio.yml) builds the image on pull requests and publishes `ghcr.io/ai-hermes/vela-apps-studio` on `main`, including manual runs on `main`. It publishes `main`, `latest`, and `sha-<full commit>` tags and records the image digest in the run summary. The manifest uses the `main` tag and a digest-pinned PostgreSQL image. Pin Studio to a tested digest for a rollout, or substitute the full refs for your mirror:
 
    ```bash
-   IMAGE_REGISTRY=registry.example.com IMAGE_PREFIX=/container \
-     python3 scripts/image_refs.py studio/deploy/kubernetes/studio.yaml > /tmp/studio.rendered.yaml
-   kubectl --context kind-substrate apply -f /tmp/studio.rendered.yaml
-   # or override Studio with a full explicit ref:
-   kubectl --context kind-substrate -n vela-studio set image deployment/studio \
-     studio=<registry>/<prefix>/vela-studio:<tag>
+   STUDIO_IMAGE='ghcr.io/ai-hermes/vela-apps-studio@sha256:<published-digest>'
+   POSTGRES_IMAGE=$(sed -n 's/^ *image: \(postgres:.*\)$/\1/p' studio.yaml)
+   sed -e "s|ghcr.io/ai-hermes/vela-apps-studio:main|${STUDIO_IMAGE}|" \
+       -e "s|postgres:18-alpine@sha256:[0-9a-f]*|${POSTGRES_IMAGE}|" \
+       studio.yaml > /tmp/studio.rendered.yaml
    ```
 
-2. **Apply `studio.yaml`.** It includes the `vela-studio` Namespace and the
+2. **Apply `/tmp/studio.rendered.yaml`.** It includes the `vela-studio` Namespace and the
    ConfigMaps, so it creates those first; the pods stay pending until the
    Secret exists. To create the Namespace (and Secret) before the full apply,
    run `kubectl --context kind-substrate create namespace vela-studio` first —
@@ -69,7 +63,6 @@ Service `control-plane:8080` (`control-plane/deploy/kubernetes/control-plane.yam
 5. **Apply / rollout.**
 
    ```bash
-   kubectl --context kind-substrate apply -f /tmp/studio.rendered.yaml   # or studio.yaml if no mirror
    kubectl --context kind-substrate -n vela-studio rollout status deployment/studio-postgres
    kubectl --context kind-substrate -n vela-studio rollout status deployment/studio
    ```
@@ -84,6 +77,20 @@ Service `control-plane:8080` (`control-plane/deploy/kubernetes/control-plane.yam
    kubectl --context kind-substrate -n vela-studio exec deploy/studio -- \
      node -e 'fetch("http://127.0.0.1:8787/healthz").then(r=>r.text()).then(console.log)'
    ```
+
+## Cut over an existing deployment
+
+The old `ghcr.io/ai-hermes/vela-studio` package belongs to `ai-hermes/vela`. Wait for a successful `main` publish from this repository. A newly published GHCR package is private by default. Set its visibility to public for anonymous pulls, or configure the cluster to pull it with authorized registry credentials. Verify the digest is pullable from the target environment before changing the Deployment.
+
+Update the image in your deployment source of truth. For an existing manually managed deployment, change just the image and watch the rollout. Keep the current namespace, PostgreSQL volume and schema, Secrets, bundle, and Vela endpoint. Record the currently running digest for rollback.
+
+```bash
+kubectl --context kind-substrate -n vela-studio set image deployment/studio \
+  studio=ghcr.io/ai-hermes/vela-apps-studio@sha256:<published-digest>
+kubectl --context kind-substrate -n vela-studio rollout status deployment/studio
+```
+
+Verify `/healthz`, sign-in, and Vela API access before retiring the old publisher. Keep the old digest or a mirror available for rollback. The migration retains the existing PostgreSQL migrations and API routes.
 
 ## Access
 
