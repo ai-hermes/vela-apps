@@ -30,7 +30,7 @@ Start the BFF and Vite in separate terminals from `studio/`:
 
 ```sh
 node --env-file=.env.oidc.local server/index.ts
-STUDIO_AUTH_MODE=oidc npm run dev -- --port 5174 --strictPort
+STUDIO_AUTH_MODE=oidc pnpm run dev -- --port 5174 --strictPort
 ```
 
 Open `http://localhost:5174`.
@@ -99,7 +99,7 @@ and verify isolation against the running cluster Dex:
    from User A's and be invisible to User A.
 
 Backend tests covering this isolation run with
-`STUDIO_TEST_DATABASE_URL=postgresql://... npm test` (see `test/server/ownership.test.ts`).
+`STUDIO_TEST_DATABASE_URL=postgresql://... pnpm test` (see `test/server/ownership.test.ts`).
 Logout revokes the Studio session only. It does not sign the user out of Dex or an
 upstream identity provider; a subsequent login may use that provider's existing
 SSO session. Configure the upstream connector in Dex to use your organization’s identity source.

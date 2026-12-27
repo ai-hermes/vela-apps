@@ -19,9 +19,9 @@ The default targets the [Vela control-plane deployment](https://github.com/ai-he
 
 ## Deploy
 
-Run the commands from `studio/deploy/kubernetes/`.
+Run the commands from `apps/studio/deploy/kubernetes/`.
 
-1. **Image.** The [Studio workflow](../../../.github/workflows/studio.yml) builds the image on pull requests and publishes `ghcr.io/ai-hermes/vela-apps-studio` on `main`, including manual runs on `main`. It publishes `main`, `latest`, and `sha-<full commit>` tags and records the image digest in the run summary. The manifest uses the `main` tag and a digest-pinned PostgreSQL image. Pin Studio to a tested digest for a rollout, or substitute the full refs for your mirror:
+1. **Image.** The [Studio workflow](../../../../.github/workflows/studio.yml) builds the image on pull requests and publishes `ghcr.io/ai-hermes/vela-apps-studio` on `main`, including manual runs on `main`. It publishes `main`, `latest`, and `sha-<full commit>` tags and records the image digest in the run summary. The manifest uses the `main` tag and a digest-pinned PostgreSQL image. Pin Studio to a tested digest for a rollout, or substitute the full refs for your mirror:
 
    ```bash
    STUDIO_IMAGE='ghcr.io/ai-hermes/vela-apps-studio@sha256:<published-digest>'
