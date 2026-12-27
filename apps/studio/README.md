@@ -10,7 +10,7 @@ Vela 的通用 Agent 工作台：对话、定时任务、产物、技能与提�
 
 ## 运行
 
-需要 Node.js 24.10+、独立的 Studio PostgreSQL 数据库，以及可访问的 [Vela 控制面](https://github.com/ai-hermes/vela/blob/main/control-plane/README.md)。Studio 通过 HTTP 使用 [Vela 租户 API](https://github.com/ai-hermes/vela/blob/main/docs/api-contract.md)。可用 `VELA_CONTROL_URL` 为 BFF 和 Vite 指定控制面地址（默认 `http://127.0.0.1:8080`）。本地可启动一个 PostgreSQL 实例：
+需要 Node.js 24.10+、pnpm 11（版本见仓库根 `package.json` 的 `packageManager`）、独立的 Studio PostgreSQL 数据库，以及可访问的 [Vela 控制面](https://github.com/ai-hermes/vela/blob/main/control-plane/README.md)。Studio 通过 HTTP 使用 [Vela 租户 API](https://github.com/ai-hermes/vela/blob/main/docs/api-contract.md)。可用 `VELA_CONTROL_URL` 为 BFF 和 Vite 指定控制面地址（默认 `http://127.0.0.1:8080`）。本地可启动一个 PostgreSQL 实例：
 
 ```bash
 docker run --rm -d --name vela-studio-local-db -p 127.0.0.1:55440:5432 \
@@ -19,35 +19,35 @@ docker run --rm -d --name vela-studio-local-db -p 127.0.0.1:55440:5432 \
 ```
 
 ```bash
-cd studio
-npm ci
+pnpm install          # 在仓库根目录执行
+cd apps/studio
 ```
 
-在两个终端中从 `studio/` 启动服务：
+在两个终端中从 `apps/studio/` 启动服务：
 
 ```bash
-npm run server       # 后端 http://127.0.0.1:8787（PostgreSQL + 自动迁移）
-npm run dev          # 前端 http://localhost:5174（/api/studio → 后端，/api → Vela 控制面）
+pnpm run server       # 后端 http://127.0.0.1:8787（PostgreSQL + 自动迁移）
+pnpm run dev          # 前端 http://localhost:5174（/api/studio → 后端，/api → Vela 控制面）
 ```
 
-在 `studio/` 中运行完整验证：
+在 `apps/studio/` 中运行完整验证：
 
 ```bash
-npm run typecheck
-npm run build
-STUDIO_TEST_DATABASE_URL=postgresql://vela:local-vela-only@127.0.0.1:55440/vela npm test
+pnpm run typecheck
+pnpm run build
+STUDIO_TEST_DATABASE_URL=postgresql://vela:local-vela-only@127.0.0.1:55440/vela pnpm test
 ```
 
 ## 单镜像运行（BFF + SPA）
 
 镜像发布、Kubernetes 部署和旧镜像切换见 [部署指南](deploy/kubernetes/README.md)。
 
-`studio/Dockerfile` 是一个多阶段镜像：build 阶段 `npm ci` + `vite build` 产出 `dist/`，runtime 阶段只带 `node_modules`（prune 掉 devDeps）、`server/`（含 `server/migrations/**`）、`dist/` 与 `package.json`，以非 root 的 `node` 用户启动。
+`apps/studio/Dockerfile` 是一个多阶段镜像，构建上下文是仓库根目录：build 阶段按根 `pnpm-lock.yaml` 安装依赖并 `vite build` 产出 `dist/`，再用 `pnpm deploy --prod` 生成只含生产依赖的 `node_modules`；runtime 阶段只带该 `node_modules`、`server/`（含 `server/migrations/**`）、`dist/` 与 `package.json`，以非 root 的 `node` 用户启动。
 
 从仓库根目录构建，用容器可达的 PostgreSQL 和 Vela 地址替换示例地址：
 
 ```bash
-docker build -t vela-studio studio
+docker build -f apps/studio/Dockerfile -t vela-studio .
 docker run --rm -p 8787:8787 \
   -e DATABASE_URL=postgresql://vela:local-vela-only@host:5432/vela \
   -e VELA_CONTROL_URL=http://control-plane:8080 \

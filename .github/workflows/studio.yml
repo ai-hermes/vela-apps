@@ -3,12 +3,18 @@ name: Studio
 on:
   pull_request:
     paths:
-      - 'studio/**'
+      - 'apps/studio/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - '.github/workflows/studio.yml'
   push:
     branches: [main]
     paths:
-      - 'studio/**'
+      - 'apps/studio/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - '.github/workflows/studio.yml'
   workflow_dispatch:
 
@@ -25,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: studio
+        working-directory: apps/studio
     services:
       postgres:
         image: postgres:17-bookworm
@@ -44,15 +50,15 @@ jobs:
       STUDIO_TEST_DATABASE_URL: postgresql://vela:local-vela-only@127.0.0.1:55441/vela
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: studio/package-lock.json
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm test
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm run build
+      - run: pnpm test
 
   image:
     name: Studio OCI image
@@ -87,8 +93,8 @@ jobs:
         id: build
         uses: docker/build-push-action@v6
         with:
-          context: studio
-          file: studio/Dockerfile
+          context: .
+          file: apps/studio/Dockerfile
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

@@ -153,4 +153,4 @@ Vela 用打桩 `fetchImpl`，不依赖真实控制面。
 - OIDC 会话归属：新会话由 BFF 生成 `chat-<hex>` 并 `claimAggregate` 原子登记；沿用已归属的 aggregateId 才放行。升级前已存在的 OIDC 会话没有归属记录，迁移后对既无归属也无人认领的旧会话不再可见/可继续（不向任意用户暴露旧全局数据），需要时可手动播种 `aggregate_ownership`。
 - 加资源：`server/routes/` 新增模块，在 `server/app.ts` 的 `switch` 里挂上即可。
 - 多租户隔离：目前资源是全局的；需要隔离时给各表加 `tenant_id` 并在 `RouteContext.tenant` 上过滤。
-- 生产部署：本服务与前端同源（或由网关把 `/api/studio` 路由过来），控制面走内网；单镜像（BFF + 静态 SPA）用 `STUDIO_STATIC_DIR` 指定 `dist/`，见 `studio/Dockerfile`。
+- 生产部署：本服务与前端同源（或由网关把 `/api/studio` 路由过来），控制面走内网；单镜像（BFF + 静态 SPA）用 `STUDIO_STATIC_DIR` 指定 `dist/`，见 `apps/studio/Dockerfile`。
