@@ -1,0 +1,256 @@
+"""Durable GitHub intake and Vela assignment for the S0 demo."""
+
+import hashlib
+import hmac
+import json
+import re
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from uuid import uuid4
+
+
+class Rejected(Exception):
+    def __init__(self, message, status=409):
+        super().__init__(message)
+        self.status = status
+
+
+LIMIT = 256 * 1024
+NAME = r"[A-Za-z0-9][A-Za-z0-9_-]*"
+RELATIVE = rf"(?:{NAME}/)*{NAME}\.md"
+DOCUMENT = rf"(?:{NAME}\.md|docs/{RELATIVE})"
+COMMAND = re.compile(rf"/vela repair-link ({DOCUMENT}) ({RELATIVE}) ({RELATIVE})", re.ASCII)
+UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
+
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def object_at(document, key):
+    value = document.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def json_load(raw):
+    return json.loads(raw, object_pairs_hook=unique_object)
+
+
+@dataclass(frozen=True)
+class Policy:
+    repository: str
+    repository_id: int
+    installation_id: int
+    base: str
+    requester_ids: frozenset
+    publisher_id: int
+    vela_tenant: str
+    vela_agent: str
+    vela_url: str
+
+    def __post_init__(self):
+        if not (
+            re.fullmatch(rf"{NAME}/{NAME}", self.repository)
+            and self.repository.lower() != "ai-hermes/vela-apps"
+            and re.fullmatch(NAME, self.base)
+            and positive(self.repository_id)
+            and positive(self.installation_id)
+            and positive(self.publisher_id)
+            and self.requester_ids and all(map(positive, self.requester_ids))
+            and self.vela_tenant and UUID.fullmatch(self.vela_agent)
+        ):
+            raise ValueError("invalid demo policy")
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS thread (
+    repo_id INTEGER NOT NULL, issue_id INTEGER NOT NULL, issue_number INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, issue_id)
+);
+CREATE TABLE IF NOT EXISTS trigger_event (
+    repo_id INTEGER NOT NULL, comment_id INTEGER NOT NULL, issue_id INTEGER NOT NULL,
+    sender_id INTEGER NOT NULL, digest TEXT NOT NULL, decision TEXT NOT NULL,
+    PRIMARY KEY (repo_id, comment_id),
+    FOREIGN KEY (repo_id, issue_id) REFERENCES thread(repo_id, issue_id)
+);
+CREATE TABLE IF NOT EXISTS ticket (
+    id TEXT PRIMARY KEY, repo_id INTEGER NOT NULL, comment_id INTEGER NOT NULL,
+    mandate TEXT NOT NULL, prompt TEXT NOT NULL, assignment_id TEXT UNIQUE,
+    plan TEXT, commit_sha TEXT, pr_attempted INTEGER NOT NULL DEFAULT 0,
+    pr_number INTEGER, pr_state TEXT,
+    UNIQUE (repo_id, comment_id),
+    FOREIGN KEY (repo_id, comment_id) REFERENCES trigger_event(repo_id, comment_id)
+);
+CREATE TABLE IF NOT EXISTS delivery (
+    guid TEXT PRIMARY KEY, event TEXT NOT NULL, digest TEXT NOT NULL, receipt TEXT NOT NULL
+);
+"""
+
+
+@contextmanager
+def database(path):
+    db = sqlite3.connect(path, timeout=10)
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(SCHEMA)
+        yield db
+    finally:
+        db.close()
+
+
+def candidate_from_command(body):
+    match = COMMAND.fullmatch(body) if isinstance(body, str) and len(body) <= 300 else None
+    if match and match[2] != match[3]:
+        return dict(zip(("path", "old", "new"), match.groups()))
+    return None
+
+
+def prompt_for(repair):
+    return (
+        "Propose this exact documentation link repair. Use no tools. "
+        "Return only this JSON object without Markdown fences:\n" + json.dumps(repair)
+    )
+
+
+def ingest(db, policy, secret, event, guid, signature, raw):
+    if len(raw) > LIMIT:
+        raise Rejected("payload too large", 413)
+    expected = "sha256=" + hmac.digest(secret, raw, "sha256").hex()
+    if not re.fullmatch(r"sha256=[0-9a-f]{64}", signature) or not hmac.compare_digest(signature, expected):
+        raise Rejected("invalid signature", 401)
+    if not re.fullmatch(r"[a-z_]{1,64}", event) or not UUID.fullmatch(guid):
+        raise Rejected("invalid delivery headers", 400)
+    try:
+        body = json_load(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise Rejected("invalid JSON", 400) from None
+    if not isinstance(body, dict):
+        raise Rejected("expected a JSON object", 400)
+    digest = hashlib.sha256(raw).hexdigest()
+
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        previous = db.execute("SELECT * FROM delivery WHERE guid=?", (guid,)).fetchone()
+        if previous:
+            if (previous["event"], previous["digest"]) != (event, digest):
+                raise Rejected("delivery identifier conflict")
+            return json_load(previous["receipt"])
+        receipt = {"decision": "ignored"}
+        if event == "issue_comment" and body.get("action") == "created":
+            receipt = accept_comment(db, policy, body, digest)
+        db.execute("INSERT INTO delivery VALUES (?, ?, ?, ?)", (guid, event, digest, json.dumps(receipt)))
+        return receipt
+
+
+def accept_comment(db, policy, body, digest):
+    repo = object_at(body, "repository")
+    install = object_at(body, "installation")
+    if (not positive(repo.get("id")) or repo["id"] != policy.repository_id
+            or repo.get("full_name") != policy.repository or repo.get("default_branch") != policy.base
+            or not positive(install.get("id")) or install["id"] != policy.installation_id):
+        return {"decision": "denied_repository"}
+    issue, comment, sender = (object_at(body, key) for key in ("issue", "comment", "sender"))
+    author = object_at(comment, "user")
+    if not all(positive(value) and value <= 2**63 - 1 for value in (
+        repo["id"], issue.get("id"), issue.get("number"), comment.get("id"), sender.get("id")
+    )):
+        return {"decision": "denied_event_shape"}
+
+    keys = (repo["id"], comment["id"])
+    previous = db.execute("""
+        SELECT trigger_event.decision, ticket.id FROM trigger_event
+        LEFT JOIN ticket USING (repo_id, comment_id) WHERE repo_id=? AND comment_id=?
+    """, keys).fetchone()
+    if previous:
+        return receipt_for(previous["decision"], previous["id"])
+
+    repair = candidate_from_command(comment.get("body"))
+    if issue.get("state") != "open" or "pull_request" in issue:
+        decision = "denied_thread"
+    elif not (sender.get("type") == author.get("type") == "User" and positive(author.get("id"))
+              and sender["id"] == author["id"] and sender["id"] in policy.requester_ids):
+        decision = "denied_sender"
+    elif repair is None:
+        decision = "denied_command"
+    else:
+        decision = "accepted"
+
+    db.execute("INSERT OR IGNORE INTO thread VALUES (?, ?, ?)", (repo["id"], issue["id"], issue["number"]))
+    db.execute("INSERT INTO trigger_event VALUES (?, ?, ?, ?, ?, ?)", (*keys, issue["id"], sender["id"], digest, decision))
+    if decision != "accepted":
+        return receipt_for(decision)
+
+    ticket_id = "s0-" + uuid4().hex
+    mandate = {
+        "version": 1, "repository": policy.repository, "repository_id": policy.repository_id,
+        "installation_id": policy.installation_id, "base": policy.base,
+        "branch": f"vela/{ticket_id}", "publisher_id": policy.publisher_id,
+        "sender_id": sender["id"], "comment_id": comment["id"], "issue_number": issue["number"],
+        "operation": "open_or_update_pr", "repair": repair,
+        "vela": [policy.vela_url, policy.vela_tenant, policy.vela_agent],
+    }
+    db.execute("INSERT INTO ticket(id, repo_id, comment_id, mandate, prompt) VALUES (?, ?, ?, ?, ?)",
+               (ticket_id, *keys, json.dumps(mandate), prompt_for(repair)))
+    return receipt_for(decision, ticket_id)
+
+
+def receipt_for(decision, ticket_id=None):
+    return {"decision": decision, "ticket": ticket_id} if ticket_id else {"decision": decision}
+
+
+def load_ticket(db, ticket_id):
+    ticket = db.execute("SELECT * FROM ticket WHERE id=?", (ticket_id,)).fetchone()
+    if ticket is None:
+        raise Rejected("unknown ticket", 404)
+    return ticket, json_load(ticket["mandate"])
+
+
+def verify_assignment(request, ticket_id, mandate):
+    if (not isinstance(request, dict)
+            or [request.get(k) for k in ("tenantId", "agentId", "requestId", "aggregateId")]
+            != [*mandate["vela"][1:], ticket_id, ticket_id]
+            or not UUID.fullmatch(str(request.get("id")))):
+        raise Rejected("Vela assignment identity mismatch")
+    return request["id"]
+
+
+def dispatch(db, vela, ticket_id):
+    ticket, mandate = load_ticket(db, ticket_id)
+    vela.check_binding(mandate)
+    if ticket["assignment_id"]:
+        return ticket["assignment_id"]
+    request = vela.submit(ticket_id, ticket["prompt"])
+    assignment_id = verify_assignment(request, ticket_id, mandate)
+    with db:
+        db.execute("UPDATE ticket SET assignment_id=? WHERE id=?", (assignment_id, ticket_id))
+    return assignment_id
+
+
+def read_candidate(vela, ticket, mandate):
+    vela.check_binding(mandate)
+    if not ticket["assignment_id"]:
+        raise Rejected("ticket has no assignment")
+    request = vela.request(ticket["assignment_id"])
+    if verify_assignment(request, ticket["id"], mandate) != ticket["assignment_id"]:
+        raise Rejected("Vela assignment ID mismatch")
+    if request.get("status") != "completed":
+        raise Rejected("Vela assignment has no completed answer")
+    text = object_at(request, "answer").get("text")
+    try:
+        candidate = json_load(text) if isinstance(text, str) and len(text) <= 1024 else None
+    except (ValueError, RecursionError):
+        candidate = None
+    if candidate != mandate["repair"]:
+        raise Rejected("candidate diff exceeds the authorized repair")
+    return candidate
