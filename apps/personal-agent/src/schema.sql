@@ -1,0 +1,80 @@
+CREATE SCHEMA IF NOT EXISTS personal_agent;
+
+CREATE TABLE IF NOT EXISTS personal_agent.login_flows (
+  state text PRIMARY KEY,
+  binding_hash text NOT NULL,
+  verifier text NOT NULL,
+  nonce text NOT NULL,
+  expires_at timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS personal_agent.logins (
+  token_hash text PRIMARY KEY,
+  issuer text NOT NULL,
+  subject text NOT NULL,
+  csrf text NOT NULL,
+  expires_at timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS personal_agent.users (
+  id uuid PRIMARY KEY,
+  tenant_id text NOT NULL,
+  agent_id uuid NOT NULL,
+  issuer text NOT NULL,
+  subject text NOT NULL,
+  UNIQUE (tenant_id, agent_id, issuer, subject),
+  UNIQUE (tenant_id, agent_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS personal_agent.aggregates (
+  tenant_id text NOT NULL,
+  agent_id uuid NOT NULL,
+  aggregate_id text NOT NULL,
+  user_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  retired_at timestamptz,
+  PRIMARY KEY (tenant_id, agent_id, aggregate_id),
+  FOREIGN KEY (tenant_id, agent_id, user_id) REFERENCES personal_agent.users (tenant_id, agent_id, id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS one_current_aggregate
+  ON personal_agent.aggregates (user_id) WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS user_aggregate_history
+  ON personal_agent.aggregates (user_id, created_at DESC, aggregate_id DESC);
+
+CREATE TABLE IF NOT EXISTS personal_agent.submissions (
+  tenant_id text NOT NULL,
+  agent_id uuid NOT NULL,
+  aggregate_id text NOT NULL,
+  request_id uuid NOT NULL,
+  prompt_hash text NOT NULL,
+  attempt_id uuid,
+  lease_until timestamptz,
+  PRIMARY KEY (tenant_id, agent_id, aggregate_id, request_id),
+  FOREIGN KEY (tenant_id, agent_id, aggregate_id)
+    REFERENCES personal_agent.aggregates (tenant_id, agent_id, aggregate_id),
+  CHECK ((attempt_id IS NULL) = (lease_until IS NULL))
+);
+
+CREATE INDEX IF NOT EXISTS submission_leases
+  ON personal_agent.submissions (tenant_id, agent_id, aggregate_id, lease_until)
+  WHERE lease_until IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS personal_agent.memories (
+  user_id uuid NOT NULL,
+  id uuid NOT NULL,
+  collection text NOT NULL,
+  text text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  expires_at timestamptz NOT NULL,
+  PRIMARY KEY (user_id, id),
+  FOREIGN KEY (user_id) REFERENCES personal_agent.users (id)
+);
+
+CREATE INDEX IF NOT EXISTS user_memory_recall
+  ON personal_agent.memories (user_id, collection, created_at DESC, id DESC);
+ALTER TABLE personal_agent.memories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE personal_agent.memories FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS memory_owner ON personal_agent.memories;
+CREATE POLICY memory_owner ON personal_agent.memories
+  USING (user_id::text = current_setting('personal_agent.memory_user', true));

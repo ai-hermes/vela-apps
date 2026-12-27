@@ -1,0 +1,48 @@
+import { Pool } from 'pg';
+import { createApp } from './app.js';
+import { aggregatePattern, uuidPattern, webUrl } from './http.js';
+import { migrate } from './store.js';
+
+function required(name) {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is required`);
+  return value;
+}
+
+const allowLoopback = process.env.PERSONAL_ALLOW_HTTP_LOOPBACK === '1';
+const issuerId = required('PERSONAL_OIDC_ISSUER');
+const actorIssuer = required('PERSONAL_ACTOR_ISSUER');
+const options = {
+  allowLoopback,
+  publicUrl: webUrl(required('PERSONAL_PUBLIC_URL'), allowLoopback),
+  issuerId, issuer: webUrl(issuerId, allowLoopback),
+  clientId: required('PERSONAL_OIDC_CLIENT_ID'),
+  clientSecret: required('PERSONAL_OIDC_CLIENT_SECRET'),
+  velaUrl: webUrl(required('VELA_URL'), allowLoopback),
+  tenantId: required('VELA_TENANT_ID'),
+  tenantKey: required('VELA_TENANT_KEY'),
+  adminToken: required('VELA_ACTOR_LOOKUP_ADMIN_TOKEN'),
+  agentId: required('VELA_PERSONAL_AGENT_ID').toLowerCase(),
+  actorIssuer,
+  actorAtespace: required('PERSONAL_ACTOR_ATESPACE'),
+  actorAudience: process.env.PERSONAL_ACTOR_AUDIENCE || 'vela-personal-memory',
+};
+webUrl(actorIssuer, allowLoopback);
+if (!uuidPattern.test(options.agentId) || !aggregatePattern.test(options.actorAtespace) ||
+    options.publicUrl.pathname !== '/' || options.velaUrl.pathname !== '/') {
+  throw new Error('Invalid agent ID, atespace, or public/Vela base URL');
+}
+const port = Number(process.env.PORT ?? 8080);
+if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid PORT');
+
+const max = Number(process.env.PERSONAL_DATABASE_POOL_MAX ?? 10);
+if (!Number.isSafeInteger(max) || max < 1) throw new Error('Invalid PERSONAL_DATABASE_POOL_MAX');
+const pool = new Pool({ connectionString: required('PERSONAL_DATABASE_URL'), max, connectionTimeoutMillis: 5000,
+  statement_timeout: 5000, idle_in_transaction_session_timeout: 5000 });
+pool.on('error', (error) => console.error('personal-agent idle database connection failed', error.code ?? error.name));
+await migrate(pool);
+const server = createApp(pool, options);
+server.listen(port, process.env.HOST ?? '127.0.0.1', () => console.log(`personal-agent listening on ${server.address().port}`));
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => server.close(() => void pool.end()));
+}

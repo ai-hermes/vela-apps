@@ -1,0 +1,61 @@
+name: Personal Agent
+
+on:
+  pull_request:
+    paths:
+      - 'apps/personal-agent/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/personal-agent.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/personal-agent/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/personal-agent.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Personal Agent (PostgreSQL tests)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_PASSWORD: local-postgres-test
+        ports:
+          - 55442:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      PERSONAL_TEST_DATABASE_URL: postgresql://personal:local-personal-test@127.0.0.1:55442/personal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Create unprivileged test database
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE personal LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'local-personal-test'" \
+            -c 'CREATE DATABASE personal OWNER personal'
+      - run: pnpm --filter vela-personal-agent test

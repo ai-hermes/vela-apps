@@ -1,0 +1,9 @@
+{
+  "name": "personal-agent",
+  "clusterId": "substrate",
+  "atespace": "vela-runtime",
+  "actorName": "personal-agent-template",
+  "credentialRef": "vela",
+  "isolationPolicy": "dedicated",
+  "harnessAdapter": "pi-durable"
+}

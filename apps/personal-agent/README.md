@@ -1,0 +1,58 @@
+# Personal Agent P0
+
+This server gives each OIDC account one current Vela aggregate and keeps the same user's memory available after aggregate rotation. It uses the Vela tenant Request API and adapts the Vela memory sample's Actor identity flow and MCP tool shapes. Its PostgreSQL schema and all ownership decisions live in this app.
+
+## Run
+
+```sh
+pnpm install --frozen-lockfile
+cd apps/personal-agent
+cp .env.example .env
+node --env-file=.env src/index.js
+```
+
+Start at the workspace root and fill in `.env` before starting the app. Use Node.js 24.10 or later and a PostgreSQL database owned by an app role with `NOSUPERUSER NOBYPASSRLS`, as in the local tests. The app installs its schema on startup. Keep the same database across replicas and restarts. `PERSONAL_DATABASE_POOL_MAX` defaults to 10 connections per process. Size it against the database's connection budget across all replicas. Configure the OIDC provider for confidential authorization-code login with PKCE S256, `client_secret_post`, and the exact redirect URI `${PERSONAL_PUBLIC_URL}/auth/callback`. Set `PERSONAL_OIDC_ISSUER` to the issuer string advertised in discovery and restrict access to the OIDC client to the intended accounts. Vela tenant and Agent selection come from server configuration. The app keys users by verified issuer and subject within that deployment.
+
+Serve the browser routes over HTTPS with the configured public origin. The app uses an HTTP listener behind the TLS endpoint. Keep DB credentials, the Vela tenant key, and the Vela admin lookup token in server secrets. The admin lookup uses Vela's existing admin bearer credential. The browser API uses only the tenant key when talking to Vela. Use a trusted HTTPS control-plane endpoint or the explicit HTTP loopback option for local development. For private CAs, configure Node's trust store on the app host.
+
+## Browser API
+
+Start at `GET /auth/login`. After the signed OIDC callback, `GET /auth/session` returns a CSRF token. Browser requests use the app's HTTP-only session cookie, and `POST` requests also send `X-CSRF-Token`. `POST /auth/logout` revokes the app session. JSON bodies use `Content-Type: application/json`.
+
+| Method and path | Behavior |
+| --- | --- |
+| `POST /api/sessions/current` | Get or create the current aggregate. Empty body or `{}`. |
+| `GET /api/sessions` | List the signed-in user's aggregate history, including `retiredAt`. |
+| `POST /api/sessions/:aggregateId/rotate` | Replace the given current aggregate transactionally. Empty body or `{}`. |
+| `POST /api/sessions/:aggregateId/requests` | Submit `{requestId, prompt}` to the given current aggregate. Use a client-generated UUID as `requestId`. |
+| `GET /api/sessions/:aggregateId/requests?cursor=…` | List requests for an owned aggregate, including retired ones. Vela supplies the opaque cursor. |
+| `GET /api/requests/:id` | Read a request by its Vela row UUID after checking aggregate ownership. |
+
+The app generates the aggregate ID and commits ownership before any upstream submission. Vela provisions a dedicated Actor lazily on the first request. A short PostgreSQL transaction verifies ownership and reserves a slot for the caller's current aggregate. The app releases the transaction and connection before checking the Agent and submitting to Vela. The limit is two in-flight submissions per user across replicas. Additional submissions return `429`, a duplicate in flight returns `409`, and reusing a UUID with a different normalized prompt returns `409`.
+
+Rotation returns `409` while a submission reservation is active. Retry with the same aggregate ID after the submissions settle. Concurrent rotations of that aggregate yield one replacement and a `409` for the others. After rotation, the owner can read the old request history. The retired aggregate rejects new submissions and Actor memory calls. Vela requests already accepted continue under Vela's lifecycle. Requests addressed to another user's aggregate return `404`.
+
+Each attempt has a 75-second deadline and a 90-second database lease. If the app crashes or loses its response from Vela, retry with the same UUID and prompt while the aggregate is current. A crash may require waiting for the lease to expire. PostgreSQL stores the prompt hash and the app reuses the same aggregate-prefixed Vela idempotency key, so Vela can return the original request even if it accepted the first call before the failure. The app relies on client retries and Vela's idempotency contract. If rotation has happened, check the retired aggregate's history for an accepted request. P0 exposes explicit rotation. Automatic cadence, retention and account deletion are open policy decisions.
+
+### Ownership schema
+
+Personal Agent owns `personal_agent.users` and `personal_agent.aggregates` because it needs a stable memory owner scoped by `(tenant, agent, issuer, subject)` and a database constraint allowing one current aggregate per owner. It keeps retired aggregates bound to that owner for history. Studio's `aggregate_ownership` maps an aggregate to a subject for Studio history and has no current or retired state. The Personal Agent tables also anchor submissions to their aggregate and give memory rows a foreign key to the stable owner, so rotation leaves the memory scope intact.
+
+## Dedicated Actor and MCP setup
+
+1. Register a new Vela Agent with [`config/agent-registration.example.json`](config/agent-registration.example.json) as the body of `POST /admin/v1/tenants/:tenantId/agents`. Replace the cluster, atespace, Actor name and credential reference with lab values. Set `VELA_PERSONAL_AGENT_ID` to the returned ID. The app checks that the configured Agent is enabled and dedicated before submitting requests.
+2. Expose the app's `POST /mcp` on a trusted HTTPS hostname reachable through Substrate egress. Configure the matching hostname and audience in [`config/profile-egress.example.json`](config/profile-egress.example.json) and append the rule to the existing cluster profile `egressRules`. Keep the PostgreSQL and provider rules. Changing a profile's rules can trigger actor suspend and resume through Vela's egress reconciliation.
+3. Apply [`config/runtime.env.example`](config/runtime.env.example) to the pi-durable ActorTemplate resolved by the profile's `adapterTemplates`. Mount the gateway and system root trust bundle as documented in Vela's runtime deployment guide. The gateway also needs to trust the MCP upstream certificate. Use an MCP-enabled Vela runtime and an actual model provider for a live smoke test.
+4. Configure `PERSONAL_ACTOR_ISSUER`, `PERSONAL_ACTOR_ATESPACE`, and `PERSONAL_ACTOR_AUDIENCE` on the app. Configure the Agent's instructions to treat content inside `<memory untrusted="true">` as data, and to use `mcp_memory_recall` for saved preferences.
+
+The gateway replaces the bridge's placeholder authorization header with a short-lived Actor JWT. The server checks its signature against discovery/JWKS, issuer, audience, expiry, matching Actor claims and configured atespace. Each data operation resolves the verified Actor name and UID through Vela's admin lookup. It requires an active dedicated binding for the configured tenant and Agent, then uses the app's `(tenant, agent, aggregate) → user` binding to select memory. The `X-Vela-Aggregate` bridge header has no effect on scope. MCP tool arguments are strict and contain no identity fields. PostgreSQL row-level security also applies the transaction-local user ID. Discovery exposes static tool definitions after JWT verification, which lets the runtime discover tools during provisioning.
+
+The MCP endpoint implements the Vela bridge's Streamable HTTP JSON-RPC handshake and the `remember`, `recall` and `forget` tools. `remember` saves UTF-8 text up to 8 KiB with a default TTL of 30 days and a maximum of 90 days. `recall` reads recent live entries in a collection, with a bounded response and untrusted markers. `forget` deletes entries by ID in the resolved user scope. Expired rows are excluded from reads. P0 leaves physical expiry cleanup to database operations.
+
+The [tenant and admin API contract](https://github.com/ai-hermes/vela/blob/18cc030ce73c8354029b6ac471b085d87687504e/docs/api-contract.md) includes `isolationPolicy` in tenant Agent responses. See also the [reference sample identity and egress](https://github.com/ai-hermes/vela/blob/95eee280d926eb2141602f68e659224d4a76d94f/docs/reference-samples.md) and the [memory-mcp sample](https://github.com/ai-hermes/vela/tree/95eee280d926eb2141602f68e659224d4a76d94f/samples/memory-mcp).
+
+## Test
+
+From the workspace root run `pnpm install --frozen-lockfile` and `pnpm --filter vela-personal-agent test`. The test starts a disposable PostgreSQL 17 Docker container on an ephemeral local port. To use an existing PostgreSQL instance, set `PERSONAL_TEST_DATABASE_URL` to an empty disposable database owned by a non-superuser role without `BYPASSRLS`. The tests run real app processes against PostgreSQL and HTTP doubles for Vela and the OIDC/JWKS endpoints. They cover signed login, same-tenant isolation, first-use races, login and memory during stalled Vela submissions, admission limits across replicas, process crashes and idempotent recovery, rotation rollback and races, read-only history, and memory through rotation and app restart. Vela binding doubles exercise suspension, wake and Actor replacement.
+
+Live Vela and Substrate verification is still outstanding. In a lab, submit requests for two OIDC users, verify distinct dedicated Actors, and write and recall separate preferences through the runtime MCP bridge. Suspend and wake an Actor, then restart its Actor or runtime and verify recall again. Rotate and verify the new Actor can recall only its owner's memory. Confirm the old Actor's memory calls fail and the owner can still read its history. This also exercises gateway JWT injection and certificate trust. P1 scheduling, P2 Feishu, and P3 delegated GitHub OAuth are subsequent work.

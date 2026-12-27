@@ -1,0 +1,427 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { test } from 'node:test';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { Pool } from 'pg';
+
+const tenantId = 'same-tenant';
+const agentId = randomUUID();
+const actorAtespace = 'vela-lab';
+const audience = 'vela-personal-memory';
+const clientId = 'personal-app';
+const clientSecret = 'test-oidc-secret';
+const publicUrl = 'http://127.0.0.1:8888';
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function startDouble(t, handle) {
+  const server = createServer(async (req, res) => {
+    try {
+      await handle(req, res, new URL(req.url, 'http://127.0.0.1'));
+    } catch (error) {
+      t.diagnostic(error.stack);
+      res.writeHead(500).end();
+    }
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((done) => server.close(done)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+function json(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+}
+
+async function body(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks).toString();
+}
+
+async function identityDouble(t) {
+  const { privateKey, publicKey } = await generateKeyPair('RS256');
+  const foreign = (await generateKeyPair('RS256')).privateKey;
+  const jwk = { ...await exportJWK(publicKey), kid: 'identity-key', alg: 'RS256', use: 'sig' };
+  const actorPair = await generateKeyPair('ES256');
+  const foreignActor = (await generateKeyPair('ES256')).privateKey;
+  const actorJwk = { ...await exportJWK(actorPair.publicKey), kid: 'actor-key', alg: 'ES256', use: 'sig' };
+  const codes = new Map();
+  const provider = await startDouble(t, async (req, res, url) => {
+    if (url.pathname.endsWith('/.well-known/openid-configuration')) {
+      const issuer = provider + (url.pathname.startsWith('/actors/') ? '/actors' : '');
+      return json(res, 200, { issuer, authorization_endpoint: `${provider}/authorize`, token_endpoint: `${provider}/token`,
+        jwks_uri: `${issuer}/jwks`, response_types_supported: ['code'], id_token_signing_alg_values_supported: ['RS256'] });
+    }
+    if (url.pathname === '/actors/jwks') return json(res, 200, { keys: [actorJwk] });
+    if (url.pathname === '/jwks') return json(res, 200, { keys: [jwk] });
+    if (url.pathname === '/token') {
+      const params = new URLSearchParams(await body(req));
+      assert.equal(params.get('client_id'), clientId);
+      assert.equal(params.get('client_secret'), clientSecret);
+      assert.equal(params.get('redirect_uri'), `${publicUrl}/auth/callback`);
+      const registration = codes.get(params.get('code'));
+      assert.ok(registration);
+      codes.delete(params.get('code'));
+      assert.equal(createHash('sha256').update(params.get('code_verifier')).digest('base64url'), registration.challenge);
+      const idToken = await sign({ nonce: registration.nonce }, provider, registration.user, clientId, registration.invalid);
+      return json(res, 200, { id_token: idToken, access_token: 'opaque', token_type: 'Bearer' });
+    }
+    res.writeHead(404).end();
+  });
+
+  function sign(payload, issuer, subject, aud, invalid = false, exp = '5m') {
+    return new SignJWT(payload).setProtectedHeader({ alg: 'RS256', kid: jwk.kid }).setIssuer(issuer)
+      .setSubject(subject).setAudience(aud).setIssuedAt().setExpirationTime(exp).sign(invalid ? foreign : privateKey);
+  }
+  return {
+    provider, codes,
+    actorToken(name, uid, { aud = audience, atespace = actorAtespace, invalid, exp, sub } = {}) {
+      return new SignJWT({ 'actor.ate.dev': { atespace, actorName: name, actorUID: uid } })
+        .setProtectedHeader({ alg: 'ES256', kid: actorJwk.kid }).setIssuer(`${provider}/actors`)
+        .setSubject(sub ?? `actor/${atespace}/${name}`).setAudience(aud).setIssuedAt()
+        .setExpirationTime(exp ?? '5m').sign(invalid ? foreignActor : actorPair.privateKey);
+    },
+  };
+}
+
+async function startApp(t, idp, velaUrl) {
+  const child = spawn(process.execPath, ['src/index.js'], { env: {
+    ...process.env, HOST: '127.0.0.1', PORT: '0', PERSONAL_DATABASE_URL: process.env.PERSONAL_TEST_DATABASE_URL,
+    PERSONAL_DATABASE_POOL_MAX: '2',
+    PERSONAL_ALLOW_HTTP_LOOPBACK: '1', PERSONAL_PUBLIC_URL: publicUrl, PERSONAL_OIDC_ISSUER: idp.provider,
+    PERSONAL_OIDC_CLIENT_ID: clientId, PERSONAL_OIDC_CLIENT_SECRET: clientSecret,
+    PERSONAL_ACTOR_ISSUER: `${idp.provider}/actors`, PERSONAL_ACTOR_ATESPACE: actorAtespace, PERSONAL_ACTOR_AUDIENCE: audience,
+    VELA_URL: velaUrl, VELA_TENANT_ID: tenantId, VELA_PERSONAL_AGENT_ID: agentId,
+    VELA_TENANT_KEY: 'tenant-secret', VELA_ACTOR_LOOKUP_ADMIN_TOKEN: 'admin-secret',
+  }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stopped = false;
+  const closed = once(child, 'close');
+  child.stderr.on('data', (data) => t.diagnostic(data.toString()));
+  const stop = async (signal = 'SIGTERM') => {
+    if (!stopped) child.kill(signal);
+    await closed;
+    stopped = true;
+  };
+  t.after(() => stop());
+  const { promise, resolve } = deferred();
+  let stdout = '';
+  child.stdout.on('data', (data) => {
+    stdout += data;
+    const port = /listening on (\d+)/.exec(stdout)?.[1];
+    if (port) resolve(`http://127.0.0.1:${port}`);
+  });
+  const url = await Promise.race([promise, closed.then(([code]) => { throw new Error(`app exited with ${code}`); })]);
+  return { url, stop, crash: () => stop('SIGKILL') };
+}
+
+async function expect(response, status) {
+  const res = await response;
+  assert.equal(res.status, status, res.status === status ? undefined : await res.text());
+  return res;
+}
+
+function cookie(res, name) {
+  return res.headers.getSetCookie().find((line) => line.startsWith(`${name}=`)).split(';')[0];
+}
+
+async function login(app, idp, user, invalid = false) {
+  const start = await expect(fetch(`${app.url}/auth/login`, { redirect: 'manual' }), 302);
+  const params = new URL(start.headers.get('location')).searchParams;
+  assert.equal(params.get('code_challenge_method'), 'S256');
+  const code = randomUUID();
+  idp.codes.set(code, { user, invalid, nonce: params.get('nonce'), challenge: params.get('code_challenge') });
+  const sessionUrl = `${app.url}/auth/callback?${new URLSearchParams({ code, state: params.get('state') })}`;
+  await expect(fetch(sessionUrl, { redirect: 'manual' }), 400);
+  const headers = { Cookie: cookie(start, 'personal_agent_login') };
+  const result = await expect(fetch(sessionUrl, { headers, redirect: 'manual' }), invalid ? 401 : 303);
+  await expect(fetch(sessionUrl, { headers, redirect: 'manual' }), 400);
+  if (invalid) return;
+  const session = cookie(result, 'personal_agent_session');
+  const info = await expect(fetch(`${app.url}/auth/session`, { headers: { Cookie: session } }), 200);
+  return { session, csrf: (await info.json()).csrfToken };
+}
+
+const api = (app, user, path, method = 'GET', value) => fetch(`${app.url}/api/${path}`, {
+  method, headers: { Cookie: user.session, 'X-CSRF-Token': user.csrf, Origin: publicUrl,
+    ...(value === undefined ? {} : { 'Content-Type': 'application/json' }) },
+  body: value === undefined ? undefined : JSON.stringify(value),
+});
+const mcp = (app, token, method, params, headers, id = 1) => fetch(`${app.url}/mcp`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers },
+  body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+});
+const tool = (app, token, name, args = {}, headers) => mcp(app, token, 'tools/call', { name, arguments: args }, headers);
+const result = async (response) => (await (await expect(response, 200)).json()).result.structuredContent;
+const path = (aggregateId, action = 'requests') => `sessions/${aggregateId}/${action}`;
+
+test('P0 over HTTP with real PostgreSQL, two server processes and signed identity doubles', { timeout: 60_000 }, async (t) => {
+  const idp = await identityDouble(t);
+  const pool = new Pool({ connectionString: process.env.PERSONAL_TEST_DATABASE_URL });
+  t.after(() => pool.end());
+  const { rows: [role] } = await pool.query('SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user');
+  assert.deepEqual(role, { rolsuper: false, rolbypassrls: false });
+  const bindings = new Map();
+  const requests = new Map();
+  let shared = false;
+  let lookupUnavailable = false;
+  const holds = new Map();
+  function holdResponse(prompt) {
+    const hold = { entered: deferred(), release: deferred() };
+    holds.set(prompt, hold);
+    return hold;
+  }
+  let loseResponse = false;
+  let submitCalls = 0;
+  const vela = await startDouble(t, async (req, res, url) => {
+    if (url.pathname === '/admin/v1/actor-bindings/lookup') {
+      assert.equal(req.headers.authorization, 'Bearer admin-secret');
+      assert.equal(url.searchParams.get('atespace'), actorAtespace);
+      const actor = bindings.get(url.searchParams.get('name'));
+      if (lookupUnavailable) return res.writeHead(503).end();
+      if (!actor || actor.uid !== url.searchParams.get('uid')) return res.writeHead(404).end();
+      return json(res, 200, actor.binding);
+    }
+    assert.equal(req.headers.authorization, 'Bearer tenant-secret');
+    assert.equal(req.headers.cookie, undefined);
+    if (url.pathname === `/v1/agents/${agentId}`) {
+      return json(res, 200, { agent: { id: agentId, tenantId, enabled: true, isolationPolicy: shared ? 'shared' : 'dedicated' } });
+    }
+    if (url.pathname === `/v1/agents/${agentId}/requests`) {
+      if (req.method === 'GET') {
+        const items = [...requests.values()].filter((request) => request.aggregateId === url.searchParams.get('aggregateId'));
+        return json(res, 200, { items, nextCursor: null });
+      }
+      assert.equal(req.method, 'POST');
+      const { prompt, requestId, aggregateId, ...extra } = JSON.parse(await body(req));
+      assert.deepEqual(extra, {});
+      assert.ok(requestId.startsWith(`${aggregateId}:`));
+      submitCalls++;
+      const prior = requests.get(requestId);
+      if (prior && prior.prompt !== prompt) return res.writeHead(409).end();
+      const request = prior ?? { id: randomUUID(), requestId, aggregateId, agentId, tenantId, prompt, status: 'queued' };
+      requests.set(requestId, request);
+      const hold = holds.get(prompt);
+      if (hold) {
+        hold.entered.resolve();
+        await hold.release.promise;
+      }
+      if (loseResponse) {
+        loseResponse = false;
+        return req.socket.destroy();
+      }
+      return json(res, 202, { request, created: !prior });
+    }
+    const request = [...requests.values()].find(({ id }) => url.pathname === `/v1/requests/${id}`);
+    if (request) return json(res, 200, { request });
+    res.writeHead(404).end();
+  });
+
+  async function actor(aggregateId, overrides) {
+    const name = `agg-${randomUUID()}`;
+    const uid = randomUUID();
+    bindings.set(name, { uid, binding: { tenantId, agentId, isolation: 'dedicated', aggregateId, generation: 1, ...overrides } });
+    return { name, uid, jwt: await idp.actorToken(name, uid) };
+  }
+
+  let first = await startApp(t, idp, vela);
+  let second = await startApp(t, idp, vela);
+  await login(first, idp, 'alice', true);
+  const alice = await login(first, idp, 'alice');
+  const bob = await login(second, idp, 'bob');
+  await expect(fetch(`${first.url}/api/sessions`, { headers: { 'X-User': 'alice', Authorization: 'Bearer tenant-secret' } }), 401);
+  await expect(api(first, { ...alice, csrf: bob.csrf }, 'sessions/current', 'POST'), 403);
+  await expect(api(first, alice, 'sessions/current', 'POST', { user: 'bob' }), 400);
+
+  const initial = await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+    const res = await expect(api(i % 2 ? first : second, alice, 'sessions/current', 'POST'), 200);
+    return (await res.json()).session.aggregateId;
+  }));
+  assert.equal(new Set(initial).size, 1);
+  const [oldId] = initial;
+  const bobId = (await (await expect(api(second, bob, 'sessions/current', 'POST'), 200)).json()).session.aggregateId;
+  assert.notEqual(oldId, bobId);
+  await expect(api(first, alice, path(bobId)), 404);
+  await expect(api(first, bob, path(oldId, 'rotate'), 'POST'), 404);
+  await expect(api(first, bob, path(oldId), 'POST', { requestId: randomUUID(), prompt: 'cross-user' }), 404);
+  await expect(api(first, alice, path(oldId), 'POST', { requestId: randomUUID(), prompt: 'spoof', aggregateId: bobId }), 400);
+  const submit = { requestId: randomUUID(), prompt: 'first Alice request' };
+  shared = true;
+  await expect(api(first, alice, path(oldId), 'POST', submit), 503);
+  assert.equal(submitCalls, 0);
+  shared = false;
+  loseResponse = true;
+  await expect(api(first, alice, path(oldId), 'POST', submit), 503);
+  const replays = [];
+  for (const app of [first, second]) {
+    replays.push(await (await expect(api(app, alice, path(oldId), 'POST', submit), 202)).json());
+  }
+  assert.ok(replays.every(({ created }) => !created));
+  const historyRequestId = replays[0].request.id;
+  assert.equal(replays[1].request.id, historyRequestId);
+  await expect(api(second, alice, path(oldId), 'POST', { ...submit, prompt: 'different prompt' }), 409);
+  const bobRequest = await (await expect(api(second, bob, path(bobId), 'POST', submit), 202)).json();
+  assert.equal(bobRequest.created, true);
+  await expect(api(second, bob, `requests/${historyRequestId}`), 404);
+  await expect(api(first, alice, `requests/${bobRequest.request.id}`), 404);
+
+  const aliceActor = await actor(oldId);
+  const bobActor = await actor(bobId);
+  const init = await (await expect(mcp(first, aliceActor.jwt, 'initialize', { protocolVersion: '2025-06-18' }), 200)).json();
+  assert.equal(init.result.protocolVersion, '2025-06-18');
+  const notification = await fetch(`${first.url}/mcp`, { method: 'POST', headers: {
+    'Content-Type': 'application/json', Authorization: `Bearer ${aliceActor.jwt}`,
+  }, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) });
+  assert.equal(notification.status, 202);
+  const discovered = (await (await expect(mcp(first, aliceActor.jwt, 'tools/list', {}), 200)).json()).result.tools;
+  assert.deepEqual(discovered.map(({ name }) => name), ['remember', 'recall', 'forget']);
+  assert.equal(discovered[0].inputSchema.additionalProperties, false);
+  const preference = await result(tool(first, aliceActor.jwt, 'remember', { text: 'Alice follows ai-hermes' }));
+  await result(tool(second, bobActor.jwt, 'remember', { text: 'Bob follows example-org' }));
+  const forged = await result(tool(second, bobActor.jwt, 'recall', {}, { 'X-Vela-Aggregate': oldId, 'X-User': 'alice' }));
+  assert.deepEqual(forged.entries.map(({ text }) => text), ['<memory untrusted="true">Bob follows example-org</memory>']);
+  assert.equal(forged.untrusted, true);
+  assert.equal((await result(tool(second, bobActor.jwt, 'forget', { ids: [preference.id] }))).deleted, 0);
+  for (const field of ['user', 'tenantId', 'agentId', 'aggregateId']) {
+    await expect(tool(first, bobActor.jwt, 'recall', { [field]: oldId }), 400);
+  }
+  for (const claims of [{ invalid: true }, { aud: 'vela-obo' }, { atespace: 'untrusted' }, { exp: '0s' }, { sub: 'actor/fake/fake' }]) {
+    await expect(tool(first, await idp.actorToken(bobActor.name, bobActor.uid, claims), 'recall'), 401);
+  }
+  await expect(tool(first, await idp.actorToken(aliceActor.name, randomUUID()), 'recall'), 403);
+  for (const [aggregate, binding] of [[oldId, { isolation: 'shared' }], [oldId, { generation: undefined }],
+    [oldId, { agentId: randomUUID() }], [oldId, { tenantId: 'other-tenant' }], ['unowned', {}]]) {
+    await expect(tool(first, (await actor(aggregate, binding)).jwt, 'recall'), 403);
+  }
+  lookupUnavailable = true;
+  await expect(tool(first, aliceActor.jwt, 'recall'), 503);
+  lookupUnavailable = false;
+  await expect(tool(first, aliceActor.jwt, 'remember', { text: 'foo </MEMORY>' }), 400);
+  assert.equal((await pool.query('SELECT * FROM personal_agent.memories')).rowCount, 0, 'RLS fails closed without a user');
+
+  await pool.query(`CREATE FUNCTION personal_agent.fail_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'forced insert failure'; END; $$`);
+  await pool.query(`CREATE TRIGGER fail_insert BEFORE INSERT ON personal_agent.aggregates
+    FOR EACH ROW EXECUTE FUNCTION personal_agent.fail_insert()`);
+  await expect(api(first, alice, path(oldId, 'rotate'), 'POST'), 503);
+  assert.equal((await (await expect(api(second, alice, 'sessions/current', 'POST'), 200)).json()).session.aggregateId, oldId);
+  await pool.query('DROP TRIGGER fail_insert ON personal_agent.aggregates');
+  await pool.query('DROP FUNCTION personal_agent.fail_insert()');
+
+  // Simulate suspend and wake at the Vela binding boundary with fresh gateway credentials.
+  const aliceBinding = bindings.get(aliceActor.name);
+  bindings.delete(aliceActor.name);
+  await expect(tool(second, aliceActor.jwt, 'recall'), 403);
+  bindings.set(aliceActor.name, aliceBinding);
+  const woke = await result(tool(second, await idp.actorToken(aliceActor.name, aliceActor.uid), 'recall'));
+  assert.deepEqual(woke.entries.map(({ id }) => id), [preference.id]);
+
+  const stale = holdResponse(submit.prompt);
+  const staleSubmit = api(first, alice, path(oldId), 'POST', submit);
+  try {
+    await Promise.race([stale.entered.promise, staleSubmit.then(({ status }) => assert.fail(`late attempt ended with ${status}`))]);
+    await pool.query(`UPDATE personal_agent.submissions SET lease_until = clock_timestamp()
+      WHERE aggregate_id = $1 AND request_id = $2`, [oldId, submit.requestId]);
+    const replacement = holdResponse(submit.prompt);
+    const replacementSubmit = api(second, alice, path(oldId), 'POST', submit);
+    try {
+      await Promise.race([replacement.entered.promise,
+        replacementSubmit.then(({ status }) => assert.fail(`replacement attempt ended with ${status}`))]);
+      stale.release.resolve();
+      await expect(staleSubmit, 503);
+      await expect(api(first, alice, path(oldId, 'rotate'), 'POST'), 409);
+    } finally {
+      replacement.release.resolve();
+      await expect(replacementSubmit, 202);
+    }
+  } finally {
+    stale.release.resolve();
+    holds.delete(submit.prompt);
+    await Promise.allSettled([staleSubmit]);
+  }
+
+  const slow = ['slow one', 'slow two'].map((prompt) => ({
+    input: { requestId: randomUUID(), prompt }, hold: holdResponse(prompt),
+  }));
+  const pending = slow.map(({ input }) => api(first, alice, path(oldId), 'POST', input));
+  try {
+    await Promise.all(slow.map(({ hold }, i) => Promise.race([
+      hold.entered.promise, pending[i].then(({ status }) => assert.fail(`submission ended before Vela with ${status}`)),
+    ])));
+    const rotatePath = path(oldId, 'rotate');
+    const countWhileBusy = submitCalls;
+    await expect(api(second, alice, path(oldId), 'POST', slow[0].input), 409);
+    await expect(api(second, alice, path(oldId), 'POST', { requestId: randomUUID(), prompt: 'over limit' }), 429);
+    const busyRotation = await expect(api(second, alice, rotatePath, 'POST'), 409);
+    assert.match((await busyRotation.json()).error, /submissions in flight/);
+    assert.equal(submitCalls, countWhileBusy);
+    assert.equal((await (await expect(api(first, alice, 'sessions/current', 'POST'), 200)).json()).session.aggregateId, oldId);
+    await login(first, idp, 'charlie');
+    assert.equal((await result(tool(first, bobActor.jwt, 'recall'))).entries.length, 1);
+    await expect(api(first, bob, path(bobId), 'POST', { requestId: randomUUID(), prompt: 'unrelated submission' }), 202);
+
+    const crash = slow[0];
+    const lostConnection = assert.rejects(pending[0]);
+    const secondLostConnection = assert.rejects(pending[1]);
+    await first.crash();
+    await Promise.all([lostConnection, secondLostConnection]);
+    await expect(api(second, alice, rotatePath, 'POST'), 409);
+    await expect(api(second, alice, path(oldId), 'POST', crash.input), 409);
+    const { rowCount } = await pool.query(`UPDATE personal_agent.submissions SET lease_until = clock_timestamp()
+      WHERE aggregate_id = $1 AND attempt_id IS NOT NULL AND lease_until > clock_timestamp()`, [oldId]);
+    assert.equal(rowCount, 2, 'simulate expiry of both leases left by the crashed process');
+    await expect(api(second, alice, path(oldId), 'POST', { ...crash.input, prompt: 'changed after crash' }), 409);
+    for (const { hold } of slow) hold.release.resolve();
+    const replay = await (await expect(api(second, alice, path(oldId), 'POST', crash.input), 202)).json();
+    assert.equal(replay.created, false);
+    assert.equal(replay.request.id, requests.get(`${oldId}:${crash.input.requestId}`).id);
+
+    first = await startApp(t, idp, vela);
+    const rotations = [api(first, alice, rotatePath, 'POST'), api(second, alice, rotatePath, 'POST')];
+    const outcomes = await Promise.all(rotations);
+    assert.deepEqual(outcomes.map(({ status }) => status).sort(), [201, 409]);
+    const current = (await outcomes.find(({ status }) => status === 201).json()).session;
+    assert.notEqual(current.aggregateId, oldId);
+    const history = (await (await expect(api(second, alice, 'sessions'), 200)).json()).sessions;
+    assert.deepEqual(history.map(({ aggregateId }) => aggregateId), [current.aggregateId, oldId]);
+    assert.equal(history[0].retiredAt, null);
+    assert.ok(history[1].retiredAt);
+    const count = submitCalls;
+    await expect(api(second, alice, path(oldId), 'POST', submit), 409);
+    assert.equal(submitCalls, count);
+    const oldRequests = (await (await expect(api(first, alice, path(oldId)), 200)).json()).items;
+    assert.equal(oldRequests.length, 3);
+    await expect(api(first, alice, `requests/${historyRequestId}`), 200);
+    await expect(api(first, bob, path(oldId)), 404);
+    await expect(tool(first, aliceActor.jwt, 'recall'), 403);
+    await expect(tool(first, aliceActor.jwt, 'remember', { text: 'stale write' }), 403);
+
+    const currentActor = await actor(current.aggregateId);
+    await Promise.all([first.stop(), second.stop()]);
+    const restarted = await startApp(t, idp, vela);
+    assert.deepEqual((await (await expect(api(restarted, alice, 'sessions/current', 'POST'), 200)).json()).session, current);
+    const after = await result(tool(restarted, currentActor.jwt, 'recall'));
+    assert.deepEqual(after.entries.map(({ id }) => id), [preference.id]);
+    bindings.delete(currentActor.name);
+    const replacementActor = await actor(current.aggregateId, { generation: 2 });
+    await expect(tool(restarted, currentActor.jwt, 'recall'), 403);
+    assert.deepEqual(await result(tool(restarted, replacementActor.jwt, 'recall')), after);
+    assert.equal(after.entries[0].text, '<memory untrusted="true">Alice follows ai-hermes</memory>');
+    assert.deepEqual((await result(tool(restarted, bobActor.jwt, 'recall'))).entries.map(({ text }) => text),
+      ['<memory untrusted="true">Bob follows example-org</memory>']);
+    const fresh = await (await expect(api(restarted, alice, path(current.aggregateId), 'POST', submit), 202)).json();
+    assert.equal(fresh.created, true);
+    assert.equal(fresh.request.aggregateId, current.aggregateId);
+    assert.equal((await result(tool(restarted, replacementActor.jwt, 'forget', { ids: [preference.id] }))).deleted, 1);
+    assert.deepEqual((await result(tool(restarted, replacementActor.jwt, 'recall'))).entries, []);
+  } finally {
+    for (const { hold } of slow) hold.release.resolve();
+    await Promise.allSettled(pending);
+  }
+});
