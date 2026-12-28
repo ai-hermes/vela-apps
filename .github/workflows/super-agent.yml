@@ -1,0 +1,35 @@
+name: Super Agent
+
+on:
+  pull_request:
+    paths:
+      - 'apps/super-agent/**'
+      - '.github/workflows/super-agent.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/super-agent/**'
+      - '.github/workflows/super-agent.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Super Agent (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.11', '3.14']
+    defaults:
+      run:
+        working-directory: apps/super-agent
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m unittest discover -s tests -v
+      - run: python -m compileall -q .

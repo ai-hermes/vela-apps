@@ -1,0 +1,94 @@
+# Super Agent S0
+
+S0 handles an explicitly authorized Markdown link repair in one demo repository. An allowlisted GitHub user requests the repair with an exact comment on an open issue. An operator dispatches the resulting Ticket to a dedicated Vela Agent and separately publishes the checked result as a draft PR.
+
+```text
+GitHub issue_comment → signed intake → SQLite Thread / Trigger / Ticket / Mandate
+                                          │
+                                   operator dispatch
+                                          ↓
+                                  Vela dedicated Actor
+                                          │ completed answer (untrusted)
+                                          ↓
+                                  operator publish → checked Git objects → draft PR
+```
+
+## Local verification
+
+Use Python 3.11+ on macOS or Linux and Git 2.28+. There are no third-party Python dependencies. From the repository root:
+
+```sh
+cd apps/super-agent
+python3 -m unittest discover -s tests -v
+```
+
+Tests send signed deliveries to a loopback HTTP server, run the app against Vela and GitHub test doubles, and inspect the resulting commits in disposable Git fixture repositories. They use no external network or credentials.
+
+## Demo configuration
+
+Keep the configuration and SQLite database in a private local directory. Use the same local filesystem and canonical database path across commands. SQLite commits the delivery receipt, Trigger, Thread and Ticket together. A local process lock serializes dispatch, publication and reconciliation across invocations.
+
+Example `demo.json` with placeholder IDs and a loopback Vela API:
+
+```json
+{
+  "repository": "example/docs-demo",
+  "repository_id": 41,
+  "installation_id": 42,
+  "base": "main",
+  "requester_ids": [43],
+  "publisher_id": 44,
+  "vela_tenant": "demo-tenant",
+  "vela_agent": "d7f8bb21-d474-42dc-95ea-c6fdfe2bb3f6",
+  "vela_url": "http://127.0.0.1:9000"
+}
+```
+
+- Use a dedicated demo GitHub App installation, subscribe to `issue_comment`, and configure JSON webhook deliveries. Use a unique webhook secret. `publisher_id` is the numeric GitHub user ID of the publishing App bot. Supply the publisher with a short-lived installation token scoped to the one demo repository with Contents and Pull requests write access. Intake checks the signed installation ID. The publisher checks the token’s accessible repository list, GitHub-assigned bot author before any ref or PR mutation, and the PR creator, and relies on the operator to mint the token from the configured installation. The operator owns token issuance and refresh.
+- Register the Vela Agent with `isolationPolicy: "dedicated"`. The app requires an enabled Agent with the configured ID, tenant and explicit `dedicated` policy from `GET /v1/agents/:agentId`. Use a Vela deployment that exposes this field to tenant clients. Run this Agent without shell, write tools, GitHub credentials, or access to the publisher and its state. The prompt contains only the normalized repair proposal.
+- Expose only `POST /github/webhook` through a TLS endpoint if testing a live demo. The built-in intake binds to loopback. Keep the webhook secret in the intake environment, the Vela tenant credential in dispatch and publish, and the GitHub installation token only in the publisher environment. Treat filesystem access and the ability to invoke the publisher with that token as an operator privilege. Restrict writes to `vela/s0-*` branches to the publisher identity and protect the default branch against force pushes.
+
+The accepted comment is a single exact command with no surrounding prose:
+
+```text
+/vela repair-link README.md docs/stale.md docs/guide.md
+```
+
+The source must be a top-level `.md` file or under `docs/`. Both destinations are relative to the source file’s directory and must be `.md` paths without traversal, URLs, anchors, or query strings. The new target must exist in the pinned base as a regular file. The old destination must appear in exactly one standalone Markdown link, optionally on a `- ` list line, with blank lines or file boundaries on either side. S0 rejects source documents containing HTML delimiters, fenced-code markers, NUL bytes, or bare carriage returns. It preserves the rest of the document byte for byte. This deliberately narrow syntax keeps the change reviewable and limits where a link can be changed.
+
+```sh
+# Intake environment contains S0_WEBHOOK_SECRET.
+python3 main.py --config demo.json --db state.sqlite3 serve
+
+# Operator lists durable Ticket IDs, then dispatches one using S0_VELA_TOKEN.
+python3 main.py --config demo.json --db state.sqlite3 tickets
+python3 main.py --config demo.json --db state.sqlite3 dispatch "$ticket"
+
+# Operator can verify the completed answer using S0_VELA_TOKEN alone.
+python3 main.py --config demo.json --db state.sqlite3 check-answer "$ticket"
+
+# Operator publishes a completed result using S0_VELA_TOKEN and S0_GITHUB_TOKEN.
+python3 main.py --config demo.json --db state.sqlite3 publish "$ticket"
+
+# Operator can recover the verified PR link using S0_GITHUB_TOKEN alone.
+python3 main.py --config demo.json --db state.sqlite3 reconcile "$ticket"
+```
+
+After verifying a PR, `publish` and `reconcile` include `issue_url`, `pr_url` and `issue_reply`. The operator opens `issue_url` and manually posts `issue_reply` if the link has yet to be shared. The app has no issue-comment or merge endpoint.
+
+## Retry and reconciliation
+
+- Intake verifies HMAC-SHA256 over the exact request bytes. It deduplicates delivery IDs and detects conflicting reuses. The unique repository/comment identity prevents a redelivery under a different delivery ID from changing the original Gate decision or creating another Ticket. Edited comments, PR threads, bots and users outside the numeric allowlist cannot authorize work.
+- Each Ticket has one Vela `aggregateId` and uses it as its Vela submission idempotency key. A lost dispatch response can be retried using the saved prompt. Before a PR create, the publisher verifies the Agent’s dedicated policy and reads the completed Vela request. It checks the tenant, Agent, request, aggregate and assignment IDs. The parser accepts a bounded `answer.text` containing a single JSON object or a single Markdown fence enclosing that object. The parsed object must exactly match the stored repair.
+- The publisher independently reads the source and target from the pinned Git tree. It constructs a single-file change and persists the plan and commit SHA before updating the Ticket branch. When the base advances with no existing PR and no unresolved creation attempt, it re-inspects the current base. If the Ticket branch still points to its recorded commit, a new merge commit preserves that branch's history and makes the change a fast-forward. The publisher checks the branch and PR again before updating the ref. An interrupted update can be retried against either recorded commit, and unexpected refs are refused. Git object writes can leave unreachable objects.
+- The publisher records creation intent before calling GitHub. Explicit HTTP rejections such as `401`, `403`, `422` and `429`, plus recognized pre-send DNS or connection refusals, clear intent so an operator can correct the cause and retry on the same inspected branch. HTTP `408`, server errors, timeouts, invalid responses and interruptions retain intent.
+- `reconcile` checks all PR states for the exact head branch or reads the recorded PR, then verifies the Ticket marker, author, repository, base, head and commit. It records the verified PR in SQLite, including closed or merged state. `publish` can also restore the title of the same open PR. Open-PR reconciliation checks that the current branch still points at the inspected commit and that base history still contains the inspected base.
+- If `reconcile` reports `uncertain`, investigate the original request before resetting. Run `reconcile "$ticket" --reset` with the same `--config` and `--db` only after confirming the earlier request can no longer complete. An empty lookup alone cannot rule out a request still in flight. The reset checks again for an existing PR and rejects a foreign ref. It clears only local creation intent and preserves the inspected plan, commit and any existing branch. Only a subsequent explicit `publish` can attempt creation again.
+
+## Follow-on scope
+
+Local tests cover the Vela tenant response shape and fail-closed answer handling. Live GitHub App publishing, Vela Actor output, credentials and network isolation still need a demo integration check. For Vela format verification alone, dispatch an authorized demo Ticket and run `check-answer` after completion with only the Vela credential. This implementation uses operator commands for dispatch and publication.
+
+- **S1** adds subscriptions and follow-up routing on the same Ticket and aggregate, reauthorization of continuations, and the applicable Vela input-policy integration.
+- **S2** adds triage and observe/auto modes plus clarification routed back to the source thread.
+- **S3** adds Feishu intake and feedback.
