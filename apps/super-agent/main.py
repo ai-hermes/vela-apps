@@ -100,6 +100,8 @@ def main():
     reconcile.add_argument("ticket")
     reconcile.add_argument("--reset", action="store_true",
                            help="clear uncertain creation intent after investigating and confirming no request is in flight")
+    console = commands.add_parser("console", help="serve the local Ticket operations console")
+    console.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
 
     os.umask(0o077)
@@ -107,6 +109,13 @@ def main():
     config["requester_ids"] = frozenset(config["requester_ids"])
     policy = Policy(**config)
     db_path = args.db.resolve()
+    if args.command == "console":
+        from console import ConsoleServer
+
+        with ConsoleServer(args.port, db_path, policy, credential("S0_CONSOLE_TOKEN"), process_lock) as server:
+            print(f"Super Agent console: {server.origin}", flush=True)
+            server.serve_forever()
+        return
     if args.command == "serve":
         with WebhookServer(("127.0.0.1", args.port), db_path, policy,
                            credential("S0_WEBHOOK_SECRET").encode()) as server:
