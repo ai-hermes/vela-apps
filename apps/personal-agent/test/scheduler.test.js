@@ -107,10 +107,13 @@ test('recoverable scheduler across replicas with PostgreSQL and a Vela HTTP doub
         dropResponse = true;
         await first.dispatch();
       } else {
-        const interrupted = { query(sql, params) {
-          if (sql.startsWith('UPDATE personal_agent.schedule_runs SET status')) throw new Error('worker exited before status write');
-          return pool.query(sql, params);
-        } };
+        const interrupted = {
+          connect: () => pool.connect(),
+          query(sql, params) {
+            if (sql.startsWith('UPDATE personal_agent.schedule_runs SET status')) throw new Error('worker exited before status write');
+            return pool.query(sql, params);
+          },
+        };
         await assert.rejects(createScheduler(interrupted, options, sessions, vela).dispatch(), /worker exited/);
         assert.equal(await second.dispatch(), false);
       }

@@ -28,8 +28,16 @@ function nextRun(cron, timezone, now) {
   throw new HttpError(400, 'invalid cron or IANA timezone');
 }
 
-export async function withOwner(pool, { tenantId, agentId }, user, run) {
+export function scheduleTransaction(pool, run) {
   return transaction(pool, async (db) => {
+    // Existing schema migration takes the exclusive counterpart before acquiring table locks.
+    await db.query("SELECT pg_advisory_xact_lock_shared(hashtext('vela-apps:personal-agent:p0'))");
+    return run(db);
+  });
+}
+
+export async function withOwner(pool, { tenantId, agentId }, user, run) {
+  return scheduleTransaction(pool, async (db) => {
     const { rows: [owner] } = await db.query(`SELECT id FROM personal_agent.users
       WHERE tenant_id = $1 AND agent_id = $2 AND issuer = $3 AND subject = $4`,
     [tenantId, agentId, user.issuer, user.subject]);
@@ -95,7 +103,7 @@ export function createScheduler(pool, { tenantId, agentId, callbackUrl }, sessio
   const scope = [tenantId, agentId];
 
   async function scan(now = new Date()) {
-    return transaction(pool, async (db) => {
+    return scheduleTransaction(pool, async (db) => {
       await db.query(`SELECT set_config('personal_agent.scheduler_tenant', $1, true),
         set_config('personal_agent.scheduler_agent', $2, true)`, scope);
       const { rows: [schedule] } = await db.query(`SELECT ${fields}, owner FROM personal_agent.schedules
@@ -122,7 +130,7 @@ export function createScheduler(pool, { tenantId, agentId, callbackUrl }, sessio
 
   async function dispatch() {
     const attempt = randomUUID();
-    const { rows: [run] } = await pool.query(`WITH due AS (
+    const { rows: [run] } = await scheduleTransaction(pool, (db) => db.query(`WITH due AS (
       SELECT request_id FROM personal_agent.schedule_runs
       WHERE tenant_id = $1 AND agent_id = $2 AND status = 'pending' AND available_at <= statement_timestamp()
       ORDER BY available_at, request_id LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -131,7 +139,7 @@ export function createScheduler(pool, { tenantId, agentId, callbackUrl }, sessio
       FROM due WHERE r.request_id = due.request_id RETURNING r.*
     ) SELECT claimed.*, u.issuer, u.subject FROM claimed
       JOIN personal_agent.aggregates a USING (tenant_id, agent_id, aggregate_id)
-      JOIN personal_agent.users u ON u.id = a.user_id`, [...scope, attempt]);
+      JOIN personal_agent.users u ON u.id = a.user_id`, [...scope, attempt]));
     if (!run) return false;
     const { aggregate_id: aggregateId, request_id: id, prompt, callback_url: url } = run;
     const requestId = `${aggregateId}:${id}`;
