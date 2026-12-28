@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { DOCS_MEDIA_TYPE } from '../../shared/docs-poc.ts';
+import { isDocsEditable } from '../../shared/docs-poc.ts';
+import type { DocsPoc } from '../docs-editor-host.ts';
 import type { ArtifactFeedback, CenterArtifact } from '../../shared/artifact-center.ts';
 import { HttpError, idParam, sendJson } from '../http.ts';
 import { iso, type RouteContext } from '../route-context.ts';
@@ -61,27 +62,33 @@ function centerCursor(key: string, owner: string, tenant: string, editable: bool
   };
 }
 
-async function probeEditor(origin: string): Promise<boolean> {
+type EditorOrigins = Pick<DocsPoc, 'editorOrigin' | 'editorServiceOrigin'>;
+
+async function probeEditor({ editorOrigin, editorServiceOrigin }: EditorOrigins): Promise<boolean> {
   try {
-    const response = await fetch(origin, { redirect: 'manual', signal: AbortSignal.timeout(1500) });
+    const target = editorServiceOrigin ? `${editorServiceOrigin}/__open-artifacts/health` : editorOrigin;
+    const headers = editorServiceOrigin ? {
+      'x-forwarded-host': new URL(editorOrigin).host,
+      'x-forwarded-proto': 'https',
+    } : undefined;
+    const response = await fetch(target, { headers, redirect: 'manual', signal: AbortSignal.timeout(1500) });
     await response.body?.cancel();
-    return response.status >= 200 && response.status < 400;
+    return editorServiceOrigin ? response.ok : response.status >= 200 && response.status < 400;
   } catch {
     return false;
   }
 }
 
-async function editorReachable(ctx: RouteContext, origin?: string): Promise<boolean> {
-  if (!origin) return false;
+async function editorReachable(ctx: RouteContext, editor?: EditorOrigins): Promise<boolean> {
+  if (!editor) return false;
   const cached = editorProbes.get(ctx.vela);
   if (cached && cached.expires > ctx.now().valueOf()) return cached.ready;
-  const entry = { expires: Infinity, ready: probeEditor(origin) };
+  const entry = { expires: Infinity, ready: probeEditor(editor) };
   editorProbes.set(ctx.vela, entry);
   return entry.ready.finally(() => { entry.expires = ctx.now().valueOf() + EDITOR_CACHE_MS; });
 }
 
-function toArtifact(ctx: RouteContext, request: OwnedRequest, artifact: ArtifactMetadata, editorReady: boolean): CenterArtifact {
-  // The editor currently accepts ZIP only. Update this predicate from #14's editor capability when available.
+function toArtifact(ctx: RouteContext, request: OwnedRequest, artifact: ArtifactMetadata, editable: boolean, editorReady: boolean): CenterArtifact {
   const expired = artifact.state === 'expired' ||
     (artifact.expiresAt && Date.parse(artifact.expiresAt) <= ctx.now().valueOf());
   return {
@@ -93,7 +100,7 @@ function toArtifact(ctx: RouteContext, request: OwnedRequest, artifact: Artifact
     size: artifact.size,
     updatedAt: iso(artifact.updatedAt),
     expiresAt: artifact.expiresAt,
-    edit: artifact.mediaType !== DOCS_MEDIA_TYPE ? 'unsupported'
+    edit: !editable ? 'unsupported'
       : expired ? 'expired' : artifact.state === 'uploaded' && editorReady ? 'ready' : 'unavailable',
   };
 }
@@ -183,7 +190,7 @@ async function scanArtifacts(ctx: RouteContext, tenantId: string, onlyEditable: 
     const { items, nextCursor } = page.data;
     const candidates = items.flatMap((entry, index) => {
       const item = entry?.artifact;
-      if (!item?.requestId || item.tenantId !== tenantId || (onlyEditable && item.mediaType !== DOCS_MEDIA_TYPE)) return [];
+      if (!item?.requestId || item.tenantId !== tenantId || (onlyEditable && !isDocsEditable(item.mediaType))) return [];
       if (after && (!item.createdAt || !strictlyOlder({ id: item.id, t: item.createdAt }, after))) return [];
       return [{ item, index, requestId: item.requestId }];
     });
@@ -212,7 +219,7 @@ export async function artifactCenterRoutes(
   res: ServerResponse,
   url: URL,
   ids: string[],
-  editorOrigin?: string,
+  editor?: EditorOrigins,
 ) {
   if (!ctx.ownerSubject || !ctx.tenant || !ctx.vela.key) throw new HttpError(404, 'not found');
   if (req.method !== 'GET') throw new HttpError(405, 'method not allowed');
@@ -237,13 +244,14 @@ export async function artifactCenterRoutes(
       );
       if (!copy) throw new HttpError(404, 'not found');
       const current = await velaKeyJson(ctx.vela, { path: `/v1/artifacts/${encodeURIComponent(artifactId)}` }).catch(() => null);
-      source = { id: artifactId, mediaType: DOCS_MEDIA_TYPE, state: current?.status === 410 ? 'expired' : 'unavailable' };
+      source = { id: artifactId, state: current?.status === 410 ? 'expired' : 'unavailable' };
     }
+    const editable = !artifact || isDocsEditable(source.mediaType);
     const [feedback, ready] = await Promise.all([
       readFeedback(ctx, request, artifactId),
-      editorReachable(ctx, source.mediaType === DOCS_MEDIA_TYPE && source.state === 'uploaded' ? editorOrigin : undefined),
+      editorReachable(ctx, editable && source.state === 'uploaded' ? editor : undefined),
     ]);
-    sendJson(res, 200, { artifact: toArtifact(ctx, request, source, ready), feedback });
+    sendJson(res, 200, { artifact: toArtifact(ctx, request, source, editable, ready), feedback });
     return;
   }
   if (ids.length) throw new HttpError(404, 'not found');
@@ -254,9 +262,9 @@ export async function artifactCenterRoutes(
   const { found, next } = await scanArtifacts(ctx, tenantId, onlyEditable,
     rawCursor === null ? { anchor: null } : cursor.open(rawCursor));
   const ready = await editorReachable(ctx, found.some(({ item }) =>
-    item.mediaType === DOCS_MEDIA_TYPE && item.state === 'uploaded') ? editorOrigin : undefined);
+    isDocsEditable(item.mediaType) && item.state === 'uploaded') ? editor : undefined);
   sendJson(res, 200, {
-    items: found.map(({ item, request }) => toArtifact(ctx, request, item, ready)),
+    items: found.map(({ item, request }) => toArtifact(ctx, request, item, isDocsEditable(item.mediaType), ready)),
     nextCursor: next ? cursor.seal(next) : null,
   });
 }

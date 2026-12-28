@@ -58,6 +58,7 @@ export interface RequestOptions {
   body?: unknown;
   query?: Record<string, string | number | undefined | null>;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 /** 控制面 JSON 调用统一超时（默认 10s），避免代理/隧道挂起时整个初始化被拖死 */
@@ -103,8 +104,8 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
   let response: Response;
   try {
     const signal = options.signal
-      ? AbortSignal.any([options.signal, AbortSignal.timeout(CLIENT_TIMEOUT_MS)])
-      : AbortSignal.timeout(CLIENT_TIMEOUT_MS);
+      ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? CLIENT_TIMEOUT_MS)])
+      : AbortSignal.timeout(options.timeoutMs ?? CLIENT_TIMEOUT_MS);
     response = await fetch(buildUrl(path, options.query), {
       method,
       headers,

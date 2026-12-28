@@ -118,8 +118,12 @@ before(async () => {
   const oidc = createOidc(db, options);
   await claimAggregate(db, 'user-1', { aggregateId: 'agg-u1' });
   await claimAggregate(db, 'user-2', { aggregateId: 'agg-u2' });
-  editor = createServer((_req, res) => {
+  editor = createServer((req, res) => {
     editorProbes += 1;
+    assert.equal(req.url, '/__open-artifacts/health');
+    assert.equal(req.headers['x-forwarded-host'], 'editor.example.test');
+    assert.equal(req.headers['x-forwarded-proto'], 'https');
+    assert.equal(req.headers['x-vela-docs-service'], undefined);
     res.writeHead(editorReady ? 200 : 503).end();
   });
   await new Promise<void>((resolve) => editor.listen(0, '127.0.0.1', resolve));
@@ -129,7 +133,8 @@ before(async () => {
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   app = createApp({ db, oidc, velaBase: 'http://vela.test', velaKey: 'server-only-tenant-key', fetchImpl,
     now: () => new Date(Date.now() + clockOffset),
-    docsPoc: { studioOrigin: base, editorOrigin: `http://127.0.0.1:${(editor.address() as AddressInfo).port}`, secret: 'b'.repeat(64) } });
+    docsPoc: { studioOrigin: base, editorOrigin: 'https://editor.example.test',
+      editorServiceOrigin: `http://127.0.0.1:${(editor.address() as AddressInfo).port}`, secret: 'b'.repeat(64) } });
   await db.query(
     `INSERT INTO oidc_sessions(token_hash,subject,issuer,display_name,email,tenant_id,csrf_token,expires_at) VALUES
      ($1,$2,$3,$4,$5,$6,$7,now()+interval '1 hour'),($8,$9,$10,$11,$12,$13,$14,now()+interval '1 hour')`,

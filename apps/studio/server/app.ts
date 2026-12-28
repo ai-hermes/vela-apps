@@ -172,7 +172,7 @@ export function createApp(options: AppOptions) {
           return;
         case 'artifacts':
           if (rest[0] === 'center') {
-            await artifactCenterRoutes({ ...ctx, vela: docsVela }, req, res, url, rest.slice(1), docsPoc?.editorOrigin);
+            await artifactCenterRoutes({ ...ctx, vela: docsVela }, req, res, url, rest.slice(1), docsPoc);
           } else {
             await artifactRoutes(ctx, req, res, url, rest);
           }
