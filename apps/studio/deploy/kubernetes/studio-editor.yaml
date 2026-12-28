@@ -1,0 +1,165 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: studio-editor-data
+  namespace: vela-studio
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: studio-editor
+  namespace: vela-studio
+spec:
+  # Set to 1 only after the Docs bridge can use the split origins (see README).
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: studio-editor
+  template:
+    metadata:
+      labels:
+        app: studio-editor
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: editor
+          image: studio-editor:v0.38.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: OA_APP_ORIGIN
+              value: https://editor.example.net
+            - name: OA_CONTENT_ORIGIN
+              value: 'https://{id}.content.example.org'
+            - name: OA_FRAME_ANCESTORS
+              value: $(OA_APP_ORIGIN)
+            - name: OA_TRUST_PROXY
+              value: "1"
+            - name: STUDIO_PUBLIC_URL
+              value: https://studio.example.com
+            # This config keys off the public Studio origin for launch checks.
+            # The split-origin bridge must also take an internal callback URL.
+            - name: OA_PLUGINS
+              value: >-
+                [{"use":"/opt/vela/host-plugin.mjs","config":{"studioOrigin":"$(STUDIO_PUBLIC_URL)","secret":{"env":"STUDIO_DOCS_SECRET"}}}]
+            - name: STUDIO_DOCS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: studio-secrets
+                  key: STUDIO_DOCS_SECRET
+            - name: OA_SIGNING_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: studio-editor-signing
+                  key: OA_SIGNING_KEYS
+            - name: OA_DATA_DIR
+              value: /var/lib/open-artifacts
+          ports:
+            - name: http
+              containerPort: 4900
+          readinessProbe:
+            httpGet:
+              path: /__open-artifacts/health
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /__open-artifacts/health
+              port: http
+            initialDelaySeconds: 15
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/open-artifacts
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: studio-editor-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: studio-editor
+  namespace: vela-studio
+spec:
+  selector:
+    app: studio-editor
+  ports:
+    - name: http
+      port: 4900
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: studio-editor
+  namespace: vela-studio
+spec:
+  podSelector:
+    matchLabels:
+      app: studio-editor
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: studio
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-system
+          podSelector:
+            matchLabels:
+              app: ingress-controller
+      ports:
+        - {protocol: TCP, port: 4900}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: studio
+      ports:
+        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 8787}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: studio-editor-bridge
+  namespace: vela-studio
+spec:
+  podSelector:
+    matchLabels:
+      app: studio
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: studio-editor
+      ports:
+        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 8787}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: studio-editor
+      ports:
+        - {protocol: TCP, port: 4900}

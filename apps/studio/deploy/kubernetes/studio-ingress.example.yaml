@@ -1,0 +1,67 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: studio-and-editor
+  namespace: vela-studio
+spec:
+  ingressClassName: public
+  tls:
+    - hosts: [studio.example.com]
+      secretName: studio-tls
+    - hosts: [editor.example.net]
+      secretName: studio-editor-tls
+    - hosts: ["*.content.example.org"]
+      secretName: studio-editor-content-tls
+  rules:
+    - host: studio.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: studio
+                port:
+                  name: http
+    - host: editor.example.net
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: studio-editor
+                port:
+                  name: http
+    - host: "*.content.example.org"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: studio-editor
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-studio-public-ingress
+  namespace: vela-studio
+spec:
+  podSelector:
+    matchLabels:
+      app: studio
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-system
+          podSelector:
+            matchLabels:
+              app: ingress-controller
+      ports:
+        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 8787}

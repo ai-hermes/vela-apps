@@ -105,3 +105,10 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: printf '`%s@%s`\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  editor-image:
+    name: Studio editor OCI image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f apps/studio/editor/Dockerfile -t studio-editor:v0.38.0 .
