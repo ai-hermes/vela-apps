@@ -4,6 +4,7 @@ import { isDocsEditable } from '../../shared/docs-poc.ts';
 import type { DocsPoc } from '../docs-editor-host.ts';
 import type { ArtifactFeedback, CenterArtifact } from '../../shared/artifact-center.ts';
 import { HttpError, idParam, sendJson } from '../http.ts';
+import { ownedAggregateIds } from '../ownership.ts';
 import { iso, type RouteContext } from '../route-context.ts';
 import { velaKeyJson } from '../vela.ts';
 import { ownedRequest, strictlyOlder } from './vela-v1.ts';
@@ -27,6 +28,9 @@ const CENTER_PAGE_SIZE = 20;
 const VELA_PAGE_SIZE = 100;
 const MAX_ARTIFACT_PAGES = 5;
 const REQUEST_BATCH_SIZE = 10;
+const MAX_REQUEST_DETAILS = 20;
+const MAX_CACHED_REQUESTS = 10_000;
+const requestAggregates = new WeakMap<RouteContext['vela'], Map<string, string>>();
 const EDITOR_CACHE_MS = 5_000;
 const editorProbes = new WeakMap<RouteContext['vela'], { expires: number; ready: Promise<boolean> }>();
 
@@ -163,22 +167,55 @@ async function readFeedback(ctx: RouteContext, request: OwnedRequest, artifactId
   }));
 }
 
-async function scanArtifacts(ctx: RouteContext, tenantId: string, onlyEditable: boolean, initial: CenterCursor) {
+async function scanArtifacts(ctx: RouteContext, owner: string, tenantId: string, onlyEditable: boolean, initial: CenterCursor) {
   const found: Array<{ item: ArtifactMetadata; request: OwnedRequest }> = [];
+  const owned = await ownedAggregateIds(ctx.db, owner);
+  if (owned.size === 0) return { found, next: null };
+
+  let aggregates = requestAggregates.get(ctx.vela);
+  if (!aggregates) {
+    aggregates = new Map();
+    requestAggregates.set(ctx.vela, aggregates);
+  }
+  const cache = aggregates;
   const requests = new Map<string, Promise<OwnedRequest | null>>();
-  let { anchor, after } = initial;
+  let remaining = MAX_REQUEST_DETAILS;
+  let { anchor } = initial;
+  const { after } = initial;
+
+  async function loadRequest(id: string, key: string) {
+    // An unresolved request may belong to another user. Skip it and retry on a fresh scan.
+    const result = await velaKeyJson<{ request: OwnedRequest }>(ctx.vela, {
+      path: `/v1/requests/${encodeURIComponent(id)}`,
+    }).catch(() => null);
+    const request = result?.ok ? result.data?.request : undefined;
+    if (request?.id !== id || request.tenantId !== tenantId || !request.aggregateId) return null;
+    // Cache immutable routing only. Check current Studio ownership every time,
+    // and use live request details to verify artifact membership on owned rows.
+    if (!cache.has(key) && cache.size >= MAX_CACHED_REQUESTS) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(key, request.aggregateId);
+    return owned.has(request.aggregateId) ? request : null;
+  }
 
   function getRequest(id: string) {
     const existing = requests.get(id);
     if (existing) return existing;
-    const pending = ownedRequest(ctx, id).then(({ request }) =>
-      request.id === id && request.tenantId === tenantId ? request : null,
-    ).catch((error: unknown) => {
-      if (error instanceof HttpError && error.status === 404) return null;
-      throw error;
-    });
+    const key = JSON.stringify([tenantId, id]);
+    const aggregate = cache.get(key);
+    if (aggregate && !owned.has(aggregate)) return Promise.resolve(null);
+    if (remaining === 0) return undefined;
+    remaining -= 1;
+    const pending = loadRequest(id, key);
     requests.set(id, pending);
     return pending;
+  }
+
+  function resumeAfter(item: ArtifactMetadata): CenterCursor {
+    if (!item.createdAt) throw new HttpError(502, 'Vela 产物暂不可用');
+    return { anchor, after: { id: item.id, t: item.createdAt } };
   }
 
   for (let pageNumber = 0; pageNumber < MAX_ARTIFACT_PAGES; pageNumber += 1) {
@@ -194,18 +231,29 @@ async function scanArtifacts(ctx: RouteContext, tenantId: string, onlyEditable: 
       if (after && (!item.createdAt || !strictlyOlder({ id: item.id, t: item.createdAt }, after))) return [];
       return [{ item, index, requestId: item.requestId }];
     });
-    for (let start = 0; start < candidates.length; start += REQUEST_BATCH_SIZE) {
-      const batch = candidates.slice(start, start + REQUEST_BATCH_SIZE);
-      const owned = await Promise.all(batch.map(({ requestId }) => getRequest(requestId)));
-      for (const [offset, { item, index }] of batch.entries()) {
-        const request = owned[offset];
+    let start = 0;
+    while (start < candidates.length) {
+      const batch: Array<Promise<OwnedRequest | null>> = [];
+      for (const { requestId } of candidates.slice(start, start + REQUEST_BATCH_SIZE)) {
+        const pending = getRequest(requestId);
+        if (!pending) break;
+        batch.push(pending);
+      }
+      if (batch.length === 0) {
+        // Resume before the first candidate we could not look up.
+        const last = candidates[start - 1];
+        return { found, next: last ? resumeAfter(last.item) : { anchor, after } };
+      }
+      const details = await Promise.all(batch);
+      for (const [offset, request] of details.entries()) {
+        const { item, index } = candidates[start + offset]!;
         if (!request?.producedArtifacts?.some((entry) => entry?.artifact?.id === item.id)) continue;
         found.push({ item, request });
         if (found.length < CENTER_PAGE_SIZE) continue;
         if (index === items.length - 1) return { found, next: nextCursor ? { anchor: nextCursor } : null };
-        if (!item.createdAt) throw new HttpError(502, 'Vela 产物暂不可用');
-        return { found, next: { anchor, after: { id: item.id, t: item.createdAt } } };
+        return { found, next: resumeAfter(item) };
       }
+      start += batch.length;
     }
     if (!nextCursor) return { found, next: null };
     anchor = nextCursor;
@@ -259,7 +307,7 @@ export async function artifactCenterRoutes(
   const onlyEditable = url.searchParams.get('editable') === 'true';
   const cursor = centerCursor(ctx.vela.key, ctx.ownerSubject, tenantId, onlyEditable);
   const rawCursor = url.searchParams.get('cursor');
-  const { found, next } = await scanArtifacts(ctx, tenantId, onlyEditable,
+  const { found, next } = await scanArtifacts(ctx, ctx.ownerSubject, tenantId, onlyEditable,
     rawCursor === null ? { anchor: null } : cursor.open(rawCursor));
   const ready = await editorReachable(ctx, found.some(({ item }) =>
     isDocsEditable(item.mediaType) && item.state === 'uploaded') ? editor : undefined);
