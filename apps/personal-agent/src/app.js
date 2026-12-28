@@ -29,10 +29,10 @@ export function createApp(pool, options) {
       const url = new URL(req.url, options.publicUrl);
       const { pathname } = url;
       const method = req.method;
+      if (await callback(req, res, url)) return;
       if (method === 'GET' && pathname === '/healthz') return json(res, 200, { status: 'ok' });
       if (pathname === '/mcp') return await memory(req, res);
       if (await oidc.route(req, res, url)) return;
-      if (await callback(req, res, url)) return;
       if (!pathname.startsWith('/api/')) throw new HttpError(404, 'route not found');
       const user = await oidc.identity(req);
       if (!user) throw new HttpError(401, 'login required');
