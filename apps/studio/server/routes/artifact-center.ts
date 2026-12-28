@@ -30,6 +30,8 @@ const MAX_ARTIFACT_PAGES = 5;
 const REQUEST_BATCH_SIZE = 10;
 const MAX_REQUEST_DETAILS = 20;
 const MAX_CACHED_REQUESTS = 10_000;
+const RETRY_LOOKUP = Symbol('retry request lookup');
+type RequestLookup = OwnedRequest | null | typeof RETRY_LOOKUP;
 const requestAggregates = new WeakMap<RouteContext['vela'], Map<string, string>>();
 const EDITOR_CACHE_MS = 5_000;
 const editorProbes = new WeakMap<RouteContext['vela'], { expires: number; ready: Promise<boolean> }>();
@@ -178,18 +180,19 @@ async function scanArtifacts(ctx: RouteContext, owner: string, tenantId: string,
     requestAggregates.set(ctx.vela, aggregates);
   }
   const cache = aggregates;
-  const requests = new Map<string, Promise<OwnedRequest | null>>();
+  const requests = new Map<string, Promise<RequestLookup>>();
   let remaining = MAX_REQUEST_DETAILS;
   let { anchor } = initial;
   const { after } = initial;
 
-  async function loadRequest(id: string, key: string) {
-    // An unresolved request may belong to another user. Skip it and retry on a fresh scan.
+  async function loadRequest(id: string, key: string): Promise<RequestLookup> {
     const result = await velaKeyJson<{ request: OwnedRequest }>(ctx.vela, {
       path: `/v1/requests/${encodeURIComponent(id)}`,
     }).catch(() => null);
-    const request = result?.ok ? result.data?.request : undefined;
-    if (request?.id !== id || request.tenantId !== tenantId || !request.aggregateId) return null;
+    if (result?.status === 404) return null;
+    if (!result?.ok) return RETRY_LOOKUP;
+    const request = result.data?.request;
+    if (request?.id !== id || request.tenantId !== tenantId || !request.aggregateId) return RETRY_LOOKUP;
     // Cache immutable routing only. Check current Studio ownership every time,
     // and use live request details to verify artifact membership on owned rows.
     if (!cache.has(key) && cache.size >= MAX_CACHED_REQUESTS) {
@@ -218,6 +221,11 @@ async function scanArtifacts(ctx: RouteContext, owner: string, tenantId: string,
     return { anchor, after: { id: item.id, t: item.createdAt } };
   }
 
+  function pauseBefore(previous?: ArtifactMetadata) {
+    // Both the lookup budget and a retryable failure end the page at the last consumed candidate.
+    return { found, next: previous ? resumeAfter(previous) : { anchor, after } };
+  }
+
   for (let pageNumber = 0; pageNumber < MAX_ARTIFACT_PAGES; pageNumber += 1) {
     const page = await velaKeyJson<{ items: Array<{ artifact: ArtifactMetadata }>; nextCursor?: string }>(ctx.vela, {
       path: '/v1/artifacts',
@@ -233,20 +241,18 @@ async function scanArtifacts(ctx: RouteContext, owner: string, tenantId: string,
     });
     let start = 0;
     while (start < candidates.length) {
-      const batch: Array<Promise<OwnedRequest | null>> = [];
+      const batch: Array<Promise<RequestLookup>> = [];
       for (const { requestId } of candidates.slice(start, start + REQUEST_BATCH_SIZE)) {
         const pending = getRequest(requestId);
         if (!pending) break;
         batch.push(pending);
       }
-      if (batch.length === 0) {
-        // Resume before the first candidate we could not look up.
-        const last = candidates[start - 1];
-        return { found, next: last ? resumeAfter(last.item) : { anchor, after } };
-      }
+      if (batch.length === 0) return pauseBefore(candidates[start - 1]?.item);
       const details = await Promise.all(batch);
       for (const [offset, request] of details.entries()) {
-        const { item, index } = candidates[start + offset]!;
+        const position = start + offset;
+        if (request === RETRY_LOOKUP) return pauseBefore(candidates[position - 1]?.item);
+        const { item, index } = candidates[position]!;
         if (!request?.producedArtifacts?.some((entry) => entry?.artifact?.id === item.id)) continue;
         found.push({ item, request });
         if (found.length < CENTER_PAGE_SIZE) continue;

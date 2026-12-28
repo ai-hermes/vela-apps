@@ -30,7 +30,7 @@ const foreignDocs = { artifact: { ...docs.artifact, id: 'art-foreign', requestId
 const plain = { ...artifact, artifact: { ...artifact.artifact, tenantId: options.tenantId, requestId: 'req-1' } };
 type ListedArtifact = typeof docs & { artifact: { createdAt?: string } };
 let artifactPages: Map<string | null, { items: ListedArtifact[]; nextCursor: string | null }> | undefined;
-const foreignDetailFailures = new Map<string, number>();
+const requestDetailFailures = new Map<string, number>();
 let sourceExpired = false;
 let editorReady = true;
 let editorProbes = 0;
@@ -78,11 +78,16 @@ const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
           item.requestId === 'req-1' && item.id !== 'art-unlinked')),
       ] } });
   }
+  if (url.pathname.startsWith('/v1/requests/')) {
+    const status = requestDetailFailures.get(url.pathname.split('/').at(-1)!);
+    if (status) return json(status, { error: 'synthetic request failure' });
+  }
+  if (url.pathname === '/v1/requests/req-rate-limited') {
+    return json(200, { request: { id: 'req-rate-limited', tenantId: options.tenantId, aggregateId: 'agg-u1',
+      agentId: 'agent-a', producedArtifacts: [{ artifact: { id: 'art-rate-limited' } }] } });
+  }
   if (url.pathname.startsWith('/v1/requests/req-bulk-')) {
     const id = url.pathname.split('/').at(-1)!;
-    const status = foreignDetailFailures.get(id);
-    if (status === 0) throw new Error('synthetic network failure');
-    if (status) return json(status, { error: 'synthetic request failure' });
     return json(200, { request: { id, tenantId: options.tenantId, aggregateId: 'agg-u2', agentId: 'agent-a',
       producedArtifacts: [{ artifact: { id: id.replace('req-', 'art-') } }] } });
   }
@@ -312,12 +317,12 @@ test('artifact center fills pages across mixed ownership and resumes after an op
   });
 });
 
-test('artifact center bounds cold lookups, skips individual Vela failures and reuses foreign mappings', {
+test('artifact center bounds cold lookups, skips 404s and reuses foreign mappings', {
   skip: !DATABASE_URL,
 }, async (t) => {
   t.after(() => {
     artifactPages = undefined;
-    foreignDetailFailures.clear();
+    requestDetailFailures.clear();
   });
   const center = '/api/studio/artifacts/center';
   // Use Vela's createdAt/id order and put the second owned row after the budget boundary.
@@ -333,9 +338,7 @@ test('artifact center bounds cold lookups, skips individual Vela failures and re
     index === 0 ? null : `bulk-${index}`,
     { items: listed.slice(index * 100, (index + 1) * 100), nextCursor: index < 4 ? `bulk-${index + 1}` : null },
   ]));
-  foreignDetailFailures.set('req-bulk-999', 429);
-  foreignDetailFailures.set('req-bulk-998', 503);
-  foreignDetailFailures.set('req-bulk-996', 0);
+  requestDetailFailures.set('req-bulk-999', 404);
 
   async function load(path: string, token = 'token-user-1') {
     const before = calls.length;
@@ -356,17 +359,45 @@ test('artifact center bounds cold lookups, skips individual Vela failures and re
   assert.ok(next.nextCursor);
 
   // Successful foreign mappings need no detail call from Alice, even if Vela now fails that lookup.
-  foreignDetailFailures.set('req-bulk-995', 503);
-  foreignDetailFailures.delete('req-bulk-999');
+  requestDetailFailures.set('req-bulk-995', 503);
   const warm = await load(center);
   assert.deepEqual(warm.ids, ['art-docs', 'art-1']);
-  assert.ok(warm.details.includes('/v1/requests/req-bulk-999'), 'retry a failed lookup on a fresh load');
   assert.ok(!warm.details.includes('/v1/requests/req-bulk-995'), 'skip a known foreign request');
-  foreignDetailFailures.delete('req-bulk-995');
+  requestDetailFailures.delete('req-bulk-995');
   const bob = await load(center, 'token-user-2');
   assert.ok(bob.ids.includes('art-bulk-995'));
   assert.ok(bob.details.includes('/v1/requests/req-bulk-995'), 'verify live membership for the actual owner');
   assert.ok(!bob.details.includes('/v1/requests/req-1'));
+});
+
+test('artifact center resumes before an owned request that returned 429', { skip: !DATABASE_URL }, async (t) => {
+  t.after(() => {
+    artifactPages = undefined;
+    requestDetailFailures.clear();
+  });
+  const center = '/api/studio/artifacts/center';
+  const withTimestamp = (entry: ListedArtifact, second: number): ListedArtifact => ({
+    ...entry, artifact: { ...entry.artifact, createdAt: `2026-12-28T00:00:0${second}Z` },
+  });
+  const rateLimited = { ...docs, artifact: { ...docs.artifact, id: 'art-rate-limited', requestId: 'req-rate-limited' } };
+  artifactPages = new Map([[null, { items: [withTimestamp(docs, 3), withTimestamp(rateLimited, 2), withTimestamp(plain, 1)],
+    nextCursor: null }]]);
+  requestDetailFailures.set('req-rate-limited', 429);
+
+  async function load(path: string) {
+    const page = await request(path, 'token-user-1');
+    assert.equal(page.status, 200, page.text);
+    const { items, nextCursor } = JSON.parse(page.text);
+    return { ids: items.map((item: { id: string }) => item.id), nextCursor };
+  }
+
+  const first = await load(center);
+  assert.deepEqual(first.ids, ['art-docs']);
+  assert.ok(first.nextCursor);
+  requestDetailFailures.delete('req-rate-limited');
+  assert.deepEqual(await load(`${center}?cursor=${first.nextCursor}`), {
+    ids: ['art-rate-limited', 'art-1'], nextCursor: null,
+  });
 });
 
 test('artifact center read API is unavailable in legacy mode', { skip: !DATABASE_URL }, async (t) => {
