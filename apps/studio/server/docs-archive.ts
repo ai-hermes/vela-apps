@@ -6,7 +6,7 @@ export const digest = (bytes: string | Buffer) => createHash('sha256').update(by
 export const DOCS_SOURCE_LIMIT = 128 * 1024;
 export const DOCS_EXPORT_LIMIT = 2 * 1024 * 1024;
 
-export async function boundedBytes(response: Response, limit: number): Promise<Buffer> {
+export async function boundedBytes(response: Response, limit: number, tooLarge = 'Docs archive is too large'): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
   const reader = response.body?.getReader();
   let size = 0;
@@ -16,7 +16,7 @@ export async function boundedBytes(response: Response, limit: number): Promise<B
         const { done, value } = await reader.read();
         if (done) break;
         size += value.length;
-        if (size > limit) throw new HttpError(413, 'Docs archive is too large');
+        if (size > limit) throw new HttpError(413, tooLarge);
         chunks.push(value);
       }
     } finally {
@@ -27,8 +27,8 @@ export async function boundedBytes(response: Response, limit: number): Promise<B
   return Buffer.concat(chunks, size);
 }
 
-function readZip(bytes: Buffer, source: boolean): Promise<Map<string, unknown>> {
-  const limit = source ? DOCS_SOURCE_LIMIT : DOCS_EXPORT_LIMIT;
+function readZip(bytes: Buffer, source: boolean, converted = false): Promise<Map<string, unknown>> {
+  const limit = source && !converted ? DOCS_SOURCE_LIMIT : DOCS_EXPORT_LIMIT;
   return new Promise((resolve, reject) => {
     yauzl.fromBuffer(bytes, { lazyEntries: true, strictFileNames: true }, (error, zip) => {
       if (error || !zip) return reject(error);
@@ -59,7 +59,8 @@ function readZip(bytes: Buffer, source: boolean): Promise<Map<string, unknown>> 
           }
           return zip.readEntry();
         }
-        if (source && !document && path !== '.artifact.json') return stop(new Error('unsupported file'));
+        const image = converted && /^_blobs\/[a-f0-9]{32}\.(?:png|jpg|jpeg|gif|webp|avif|bmp|ico)$/.test(path);
+        if (source && !document && !image && path !== '.artifact.json') return stop(new Error('unsupported file'));
         if (!document && path !== (source ? '.artifact.json' : 'comments.json')) return zip.readEntry();
         void zipJson(zip, entry).then((data) => { files.set(path, data); zip.readEntry(); }, stop);
       });
@@ -88,9 +89,9 @@ function validateDoc(files: Map<string, unknown>): void {
       tabs.some((tab) => !files.has(`doc/tabs/${tab}.json`))) throw new Error('invalid Docs manifest');
 }
 
-export async function validateDocsSource(bytes: Buffer): Promise<void> {
+export async function validateDocsSource(bytes: Buffer, converted = false): Promise<void> {
   try {
-    const files = await readZip(bytes, true);
+    const files = await readZip(bytes, true, converted);
     validateDoc(files);
     const marker = files.get('.artifact.json');
     if (marker !== undefined && Object.keys(record(marker)).some((key) => !['id', 'title', 'type', 'release'].includes(key))) {

@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { DOCS_MEDIA_TYPE } from '../../../shared/docs-poc.ts';
+import { isDocsEditable } from '../../../shared/docs-poc.ts';
 import { useAuthStore } from '@/stores/auth';
 import { useStudio } from '@/stores/studio';
 import { Check, ChevronDown, ChevronRight, Download, Info } from 'lucide-react';
@@ -449,7 +449,7 @@ export function ArtifactsBlock({ block }: { block: Extract<Block, { type: 'artif
                 </div>
               </div>
               <div className="flex shrink-0 flex-wrap justify-end gap-2">
-                {oidc && docsPoc && downloadable && item.artifact.mediaType === DOCS_MEDIA_TYPE && (
+                {oidc && docsPoc && downloadable && isDocsEditable(item.artifact.mediaType) && (
                   <Button asChild variant="outline" size="xs">
                     <Link to={`/docs-poc/${encodeURIComponent(block.requestId)}/${encodeURIComponent(item.artifact.id)}`}>编辑文档</Link>
                   </Button>
