@@ -241,6 +241,12 @@ spec:
                   name: studio-secrets
                   key: STUDIO_OIDC_CLIENT_SECRET
                   optional: true
+            - name: STUDIO_DOCS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: studio-secrets
+                  key: STUDIO_DOCS_SECRET
+                  optional: true
           ports:
             - name: http
               containerPort: 8787
@@ -315,7 +321,9 @@ metadata:
   name: allow-dns
   namespace: vela-studio
 spec:
-  podSelector: {}
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: NotIn, values: [studio-editor]}
   policyTypes: [Egress]
   egress:
     - to:
@@ -368,7 +376,7 @@ spec:
       app: studio
   policyTypes: [Egress]
   egress:
-    # DNS is covered by the namespace-wide allow-dns policy.
+    # DNS is covered by the allow-dns policy.
     # Dedicated PostgreSQL in this namespace.
     - to:
         - podSelector:
