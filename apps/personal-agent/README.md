@@ -47,7 +47,20 @@ Use a five-field cron expression (minute, hour, day of month, month, day of week
 
 After downtime, each enabled schedule submits only its latest due slot. The run stores the first skipped slot in `skipped_from`; all cron occurrences from that instant up to the selected slot are skipped. Disabling or deleting a schedule stops future materialization. Editing its calendar or re-enabling it starts from the time of the edit. Already materialized runs keep their pinned prompt, aggregate, request ID and callback URL. A run pinned to a retired aggregate is marked `session_rotated` if Vela history has no accepted request with its key.
 
-This change provides schedule management and the dispatch engine. The follow-up adds the callback endpoint and starts the worker.
+Set `PERSONAL_VELA_CALLBACK_SECRET` to start the scheduler on each replica. Register `${PERSONAL_PUBLIC_URL}/api/vela/callback` as an enabled HTTPS endpoint for the configured Vela tenant and Agent. Use the same secret in Vela and on every replica and subscribe to `request.completed` and `request.failed`. The callback URL is pinned at materialization, so keep that URL registered until its pending runs finish. Without the secret, schedule management is available and background dispatch is paused.
+
+### Notifications
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/notifications?limit=&cursor=` | List the signed-in user's scheduled request results, newest first. Both parameters are optional. |
+| `POST /api/notifications/:id/read` | Mark an owned notification read and return it. Repeated calls preserve `readAt`. |
+
+The callback receiver follows [Vela's callback contract](https://github.com/ai-hermes/vela/blob/main/docs/callbacks.md). It verifies the HMAC over the timestamp and raw bytes with a five-minute clock tolerance, then reconciles the matching scheduled request with the Vela detail endpoint. Nonterminal waiting events are acknowledged. A waiting delivery can record the terminal result if the request has already settled. Delivery receipts and notifications commit together, and each Vela request produces at most one notification. The result is Vela's `answer` or `failure` from request detail.
+
+The list returns `{ notifications, nextCursor }` in descending `(createdAt, id)` order. The default page size is 50 and `limit` accepts integers from 1 to 100. Pass `nextCursor` unchanged as `cursor` for the next page. A `null` cursor signals the end. New results appear on a fresh first page. Expired results can disappear between pages.
+
+The app prunes read and unread notifications 90 days after creation and delivery receipts 90 days after the later of receipt and event occurrence. Existing receipts without a timestamp get 90 days from migration. Cleanup runs at startup and every minute in bounded batches across replicas, including when callback dispatch is paused. Signed request callbacks whose `occurredAt` is at least 90 days old are acknowledged without reconciliation, including manual redrives. The run retains a record that its terminal notification was created, so a different delivery cannot recreate a pruned result.
 
 ### Ownership schema
 
@@ -70,4 +83,4 @@ The [tenant and admin API contract](https://github.com/ai-hermes/vela/blob/18cc0
 
 From the workspace root run `pnpm install --frozen-lockfile` and `pnpm --filter vela-personal-agent test`. The test starts a disposable PostgreSQL 17 Docker container on an ephemeral local port. To use an existing PostgreSQL instance, set `PERSONAL_TEST_DATABASE_URL` to an empty disposable database owned by a non-superuser role without `BYPASSRLS`. The tests run real app processes against PostgreSQL and HTTP doubles for Vela and the OIDC/JWKS endpoints. They cover signed login, same-tenant isolation, first-use races, login and memory during stalled Vela submissions, admission limits across replicas, process crashes and idempotent recovery, rotation rollback and races, read-only history, and memory through rotation and app restart. Vela binding doubles exercise suspension, wake and Actor replacement.
 
-Live Vela and Substrate verification is still outstanding. In a lab, submit requests for two OIDC users, verify distinct dedicated Actors, and write and recall separate preferences through the runtime MCP bridge. Suspend and wake an Actor, then restart its Actor or runtime and verify recall again. Rotate and verify the new Actor can recall only its owner's memory. Confirm the old Actor's memory calls fail and the owner can still read its history. This also exercises gateway JWT injection and certificate trust. P1 scheduling, P2 Feishu, and P3 delegated GitHub OAuth are subsequent work.
+Live Vela and Substrate verification is still outstanding. In a lab, submit requests for two OIDC users, verify distinct dedicated Actors, and write and recall separate preferences through the runtime MCP bridge. Suspend and wake an Actor, then restart its Actor or runtime and verify recall again. Rotate and verify the new Actor can recall only its owner's memory. Confirm the old Actor's memory calls fail and the owner can still read its history. This also exercises gateway JWT injection and certificate trust. Local Vela doubles verify the submitted callback URL and signed delivery. Live callback registration and delivery remain unverified. P2 Feishu and P3 delegated GitHub OAuth are subsequent work.
