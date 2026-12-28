@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from s0 import LIMIT, Rejected, json_load, object_at
+from s0 import LIMIT, Rejected, json_load, object_at, positive
 
 
 SHA = re.compile(r"[a-f0-9]{40}")
@@ -237,3 +237,36 @@ class GitHub:
                 or type(pr.get("number")) is not int or pr["number"] < 1
                 or pr.get("state") not in ("open", "closed")):
             raise Rejected("pull request identity differs from the ticket")
+
+    def reply_path(self):
+        number = self.mandate["issue_number"]
+        if not positive(number):
+            raise Rejected("invalid issue number")
+        return self.path + f"/issues/{number}/comments"
+
+    def verify_reply(self, comment, body):
+        if (not isinstance(comment, dict) or not positive(comment.get("id"))
+                or object_at(comment, "user").get("id") != self.mandate["publisher_id"]
+                or comment.get("body") != body):
+            raise Rejected("issue reply identity differs from the ticket")
+        return comment["id"]
+
+    def find_reply(self, body, marker):
+        path = self.reply_path()
+        for page in range(1, 101):
+            comments = self.api("GET", f"{path}?per_page=30&page={page}")
+            if not isinstance(comments, list) or len(comments) > 30 or any(
+                not isinstance(comment, dict) for comment in comments
+            ):
+                raise Rejected("invalid issue comments response")
+            for comment in comments:
+                text = comment.get("body")
+                if (isinstance(text, str) and marker in text.splitlines()
+                        and object_at(comment, "user").get("id") == self.mandate["publisher_id"]):
+                    return self.verify_reply(comment, body)
+            if len(comments) < 30:
+                return None
+        raise Rejected("issue comment search limit reached")
+
+    def create_reply(self, body):
+        return self.verify_reply(self.api("POST", self.reply_path(), {"body": body}), body)

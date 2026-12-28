@@ -40,13 +40,14 @@ Example `demo.json` with placeholder IDs and a loopback Vela API:
   "publisher_id": 44,
   "vela_tenant": "demo-tenant",
   "vela_agent": "d7f8bb21-d474-42dc-95ea-c6fdfe2bb3f6",
-  "vela_url": "http://127.0.0.1:9000"
+  "vela_url": "http://127.0.0.1:9000",
+  "automation": "off"
 }
 ```
 
 - Use a dedicated demo GitHub App installation, subscribe to `issue_comment`, and configure JSON webhook deliveries. Use a unique webhook secret. `publisher_id` is the numeric GitHub user ID of the publishing App bot. Supply the publisher with a short-lived installation token scoped to the one demo repository with Contents and Pull requests write access. Intake checks the signed installation ID. The publisher checks the token’s accessible repository list, GitHub-assigned bot author before any ref or PR mutation, and the PR creator, and relies on the operator to mint the token from the configured installation. The operator owns token issuance and refresh.
 - Register the Vela Agent with `isolationPolicy: "dedicated"`. The app requires an enabled Agent with the configured ID, tenant and explicit `dedicated` policy from `GET /v1/agents/:agentId`. Use a Vela deployment that exposes this field to tenant clients. Run this Agent without shell, write tools, GitHub credentials, or access to the publisher and its state. The prompt contains only the normalized repair proposal.
-- Expose only `POST /github/webhook` through a TLS endpoint if testing a live demo. The built-in intake binds to loopback. Keep the webhook secret in the intake environment, the Vela tenant credential in dispatch and publish, and the GitHub installation token only in the publisher environment. Treat filesystem access and the ability to invoke the publisher with that token as an operator privilege. Restrict writes to `vela/s0-*` branches to the publisher identity and protect the default branch against force pushes.
+- Expose only `POST /github/webhook` through a TLS endpoint if testing a live demo. The built-in intake binds to loopback. Keep the webhook secret in the intake environment, the Vela tenant credential in the Vela client commands, and the GitHub installation token only in the publisher and full-mode worker environments. Treat filesystem access and the ability to invoke the publisher or full-mode worker with that token as an operator privilege. Restrict writes to `vela/s0-*` branches to the publisher identity and protect the default branch against force pushes.
 
 The accepted comment is a single exact command with no surrounding prose:
 
@@ -74,7 +75,23 @@ python3 main.py --config demo.json --db state.sqlite3 publish "$ticket"
 python3 main.py --config demo.json --db state.sqlite3 reconcile "$ticket"
 ```
 
-After verifying a PR, `publish` and `reconcile` include `issue_url`, `pr_url` and `issue_reply`. The operator opens `issue_url` and manually posts `issue_reply` if the link has yet to be shared. The app has no issue-comment or merge endpoint.
+After verifying a PR, `publish` and `reconcile` include `issue_url`, `pr_url` and `issue_reply` for the operator to share. Full-mode worker publication queues its own reply.
+
+## Worker automation
+
+`automation` defaults to `off`, which keeps the manual flow and makes `worker` exit without loading credentials. `dispatch` advances accepted Tickets using only `S0_VELA_TOKEN`. `full` also polls Vela for a completed answer, uses the existing publisher to create or recover the draft PR, and sends the fixed `issue_reply`. Full mode additionally needs `S0_GITHUB_TOKEN` with Issues write permission on the same single-repository installation.
+
+```sh
+python3 main.py --config demo.json --db state.sqlite3 worker
+```
+
+The worker shares the CLI process lock. It records the verified PR and one outbox entry in the same SQLite transaction. Each reply has a hidden Ticket marker. The worker checks the recorded PR and looks for the exact marked reply from the configured publisher before posting. It verifies the active publisher credential before sending and stores the returned comment ID. Tickets with PRs already recorded by manual commands stay on the manual reply flow.
+
+Create `<db>.stop` (for example `state.sqlite3.stop`) to pause all workers on that database. The worker checks the file under the process lock and before every GitHub or Vela write request. A request already in flight can still finish and its outcome can be recorded. Remove the file to resume. Changes to `automation` take effect at worker restart.
+
+Queued or admitted Vela requests are polled every five seconds. Failures retry after 5, 10, 20 and 40 seconds and park the stage on the fifth failure. Worker warnings report the Ticket, stage and reason. SQLite stores these in `worker_progress`, where a `NULL` `next_run` marks a parked stage. `outbox.attempted=1` with no `comment_id` means a send may have occurred.
+
+An uncertain PR parks immediately for operator reconciliation. An ambiguous comment send retries lookup only. If the worker cannot verify the reply after those attempts, inspect the issue and the outbox before taking over manually. A crash after intent is saved but before GitHub receives the request can also require operator recovery.
 
 ## Retry and reconciliation
 
@@ -87,7 +104,7 @@ After verifying a PR, `publish` and `reconcile` include `issue_url`, `pr_url` an
 
 ## Follow-on scope
 
-Local tests cover the Vela tenant response shape and fail-closed answer handling. Live GitHub App publishing, Vela Actor output, credentials and network isolation still need a demo integration check. For Vela format verification alone, dispatch an authorized demo Ticket and run `check-answer` after completion with only the Vela credential. This implementation uses operator commands for dispatch and publication.
+Local tests cover the Vela tenant response shape, fail-closed answer handling, and the worker pipeline with synthetic services. Live GitHub App publishing and issue replies, Vela Actor output, credentials and network isolation still need a demo integration check. For Vela format verification alone, dispatch an authorized demo Ticket and run `check-answer` after completion with only the Vela credential.
 
 - **S1** adds subscriptions and follow-up routing on the same Ticket and aggregate, reauthorization of continuations, and the applicable Vela input-policy integration.
 - **S2** adds triage and observe/auto modes plus clarification routed back to the source thread.
