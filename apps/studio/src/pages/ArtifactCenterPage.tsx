@@ -19,6 +19,8 @@ import type { ArtifactDto } from '@/api/studio';
 import { useChatStore } from '@/stores/chat';
 import type { Artifact } from '@/data/types';
 import { useStudio } from '@/stores/studio';
+import { useAuthStore } from '@/stores/auth';
+import { ProducedArtifactCenter } from './ProducedArtifactCenter';
 import { PageContainer, PageHeader, EmptyState } from '@/components/common/Page';
 import { UnderlineTabs } from '@/components/common/UnderlineTabs';
 import { DataTable } from '@/components/common/DataTable';
@@ -98,6 +100,7 @@ export function ArtifactCenterPage() {
   const studio = useStudio();
   const remote = studio.available;
   const agents = useChatStore((s) => s.agents);
+  const oidc = useAuthStore((s) => s.oidc && !!s.tenantSession);
 
   const [tab, setTab] = useState('all');
   const [kind, setKind] = useState('all');
@@ -110,10 +113,11 @@ export function ArtifactCenterPage() {
   const [pendingDelete, setPendingDelete] = useState<Artifact | null>(null);
   const dragRef = useRef<{ startX: number; startW: number } | null>(null);
   const isMobile = useIsMobile();
+  const showProduced = oidc && tab === 'produced';
 
   // Vela 模式：筛选交给后端
   useEffect(() => {
-    if (!remote) return;
+    if (!remote || showProduced) return;
     void useStudio.getState().loadArtifacts({
       tab,
       kind,
@@ -121,7 +125,7 @@ export function ArtifactCenterPage() {
       q: query.trim() || undefined,
       sort: sortDesc ? 'desc' : 'asc',
     });
-  }, [remote, tab, kind, agent, query, sortDesc]);
+  }, [remote, showProduced, tab, kind, agent, query, sortDesc]);
 
   const visible = useMemo(() => studio.artifacts.map(toUiArtifact), [studio.artifacts]);
 
@@ -170,12 +174,13 @@ export function ArtifactCenterPage() {
                 { value: 'all', label: '全部' },
                 { value: 'favorites', label: '收藏夹' },
                 { value: 'archived', label: '归档' },
+                ...(oidc ? [{ value: 'produced', label: '会话产出' }] : []),
               ]}
               value={tab}
               onValueChange={setTab}
             />
 
-            <div className="flex max-w-full flex-wrap items-center gap-3">
+            {!showProduced && <div className="flex max-w-full flex-wrap items-center gap-3">
               <Select value={kind} onValueChange={setKind}>
                 <SelectTrigger className="h-8 w-[180px] rounded-lg" aria-label="按类型筛选">
                   <SelectValue />
@@ -263,16 +268,17 @@ export function ArtifactCenterPage() {
                   同步 Vela
                 </Button>
               )}
-            </div>
+            </div>}
           </div>
 
-          {studio.error && (
+          {showProduced && <ProducedArtifactCenter />}
+          {!showProduced && studio.error && (
             <div className="rounded-lg bg-destructive/10 px-3 py-2 text-[13px] leading-5 text-destructive">
               {studio.error}
             </div>
           )}
 
-          {visible.length === 0 ? (
+          {!showProduced && (visible.length === 0 ? (
             <EmptyState
               title="暂无内容，快和 Vela 对话吧～"
               action={
@@ -339,12 +345,12 @@ export function ArtifactCenterPage() {
               ]}
               data={visible}
             />
-          )}
+          ))}
         </PageContainer>
       </div>
 
       {/* 桌面端：可拖拽详情侧栏 */}
-      {panelOpen && !isMobile && (
+      {!showProduced && panelOpen && !isMobile && (
         <aside
           data-panel="artifact"
           style={{ width }}
@@ -383,7 +389,7 @@ export function ArtifactCenterPage() {
 
       {/* 移动端：详情抽屉 */}
       <Sheet
-        open={isMobile && panelOpen && selected !== null}
+        open={!showProduced && isMobile && panelOpen && selected !== null}
         onOpenChange={(open) => {
           if (!open) {
             setSelectedId(null);

@@ -2,6 +2,7 @@
  * Vela Studio 后端（BFF）的类型化客户端：/api/studio/*
  * 所有数据由后端返回；连接错误由页面显式展示。
  */
+import type { ArtifactFeedback, CenterArtifact } from '../../shared/artifact-center.ts';
 
 const BASE = '/api/studio';
 
@@ -160,6 +161,12 @@ const json = (body: unknown): RequestInit => ({ method: 'POST', body: JSON.strin
 const patch = (body: unknown): RequestInit => ({ method: 'PATCH', body: JSON.stringify(body) });
 
 export const studioApi = {
+  centerArtifacts: (params: { editable: boolean; cursor?: string }, signal: AbortSignal) =>
+    call<{ items: CenterArtifact[]; nextCursor: string | null }>(`/artifacts/center${query(params)}`, { signal }),
+  centerArtifact: ({ requestId, id }: CenterArtifact, signal: AbortSignal) =>
+    call<{ artifact: CenterArtifact; feedback: ArtifactFeedback[] }>(
+      `/artifacts/center/${encodeURIComponent(requestId)}/${encodeURIComponent(id)}`, { signal },
+    ),
   health: () => call<ConsoleHealth>('/healthz'),
 
   /* 定时任务 */

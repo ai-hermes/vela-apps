@@ -220,6 +220,7 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
   const firstImportStarted = new Promise<void>((resolve) => { signalImportStarted = resolve; });
   const firstImportMayFinish = new Promise<void>((resolve) => { finishFirstImport = resolve; });
   const editor = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/') return res.writeHead(200).end();
     assert.equal(req.headers['x-vela-docs-service'], secret);
     assert.equal(req.headers.cookie, undefined);
     assert.equal(req.headers.authorization, undefined);
@@ -297,6 +298,18 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
   const service = (action: string, hash: string, id?: string) => fetch(`${studio.studioOrigin}/api/studio/docs-editor-access`, {
     method: 'POST', headers: { 'x-vela-docs-service': secret }, body: JSON.stringify({ action, hash, editorId: id }),
   });
+  const center = '/api/studio/artifacts/center';
+  for (const [user, requestId, artifactId] of [['alice', alice.id, aliceArtifact], ['bob', bob.id, bobArtifact]] as const) {
+    const listing = await call(`${center}?editable=true`, 'GET', user);
+    assert.equal(listing.status, 200);
+    const { items, nextCursor } = await listing.json();
+    assert.deepEqual(items.map(({ id, edit }: { id: string; edit: string }) => [id, edit]), [[artifactId, 'ready']]);
+    assert.equal(nextCursor, null);
+    const detail = await call(`${center}/${requestId}/${artifactId}`, 'GET', user);
+    assert.equal(detail.status, 200);
+    assert.equal((await detail.json()).artifact.edit, 'ready');
+  }
+  assert.equal((await call(`${center}/${alice.id}/${aliceArtifact}`, 'GET', 'bob')).status, 404);
   assert.equal((await call(`${path}/launch`, 'POST', 'bob')).status, 404);
   assert.equal((await call(`${paths(alice.id, bobArtifact)}/launch`, 'POST', 'alice')).status, 404);
   assert.equal((await call(`${path}/launch`, 'POST', 'unknown')).status, 401);
