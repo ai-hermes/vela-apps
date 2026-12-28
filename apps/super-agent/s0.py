@@ -105,6 +105,11 @@ def database(path):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.executescript(SCHEMA)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(ticket)")}
+            if "previous_branch_sha" not in columns:
+                db.execute("ALTER TABLE ticket ADD COLUMN previous_branch_sha TEXT")
         yield db
     finally:
         db.close()

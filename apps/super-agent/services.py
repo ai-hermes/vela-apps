@@ -168,17 +168,40 @@ class GitHub:
             raise Rejected("GitHub blob size mismatch", 502)
         return raw
 
-    def prepare_commit(self, plan, text, ticket):
+    def prepare_commit(self, plan, text, ticket, previous_branch):
         tree = sha(self.api("POST", self.path + "/git/trees", {
             "base_tree": plan["tree"],
             "tree": [{"path": plan["path"], "mode": "100644", "type": "blob", "content": text}],
         })["sha"])
-        return sha(self.api("POST", self.path + "/git/commits", {
-            "message": f"Repair documentation link ({ticket})", "tree": tree, "parents": [plan["base"]],
-        })["sha"])
+        parents = [plan["base"]]
+        if previous_branch is not None:
+            parents.append(previous_branch)
+        return self.checked_commit(tree, parents, f"Repair documentation link ({ticket})")
+
+    def checked_commit(self, tree, parents, message):
+        # Omit author and committer so GitHub attributes the object to the current token.
+        result = self.api("POST", self.path + "/git/commits", {
+            "message": message, "tree": tree, "parents": parents,
+        })
+        author = object_at(result, "author")
+        email = author.get("email")
+        expected = rf"{self.mandate['publisher_id']}\+[A-Za-z0-9-]+\[bot\]@users\.noreply\.github\.com"
+        if not isinstance(email, str) or not re.fullmatch(expected, email):
+            raise Rejected("GitHub commit author does not match the configured publisher bot")
+        return sha(result["sha"])
+
+    def check_publisher(self, commit):
+        # An existing commit attests to an older token, so retries need a fresh check.
+        self.checked_commit(self.tree_for(commit), [commit], "Verify publisher identity")
 
     def create_branch(self, commit):
         self.api("POST", self.path + "/git/refs", {"ref": "refs/heads/" + self.mandate["branch"], "sha": commit})
+
+    def advance_branch(self, previous, commit):
+        branch = self.mandate["branch"]
+        if self.ref(branch, missing=True) != previous or self.find_pr() is not None:
+            raise Rejected("ticket branch or pull request changed before the ref update")
+        self.api("PATCH", self.path + "/git/refs/heads/" + quote(branch), {"sha": commit, "force": False})
 
     def find_pr(self):
         owner = self.mandate["repository"].split("/", 1)[0]

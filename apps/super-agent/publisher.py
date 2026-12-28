@@ -99,6 +99,7 @@ def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False
     if pr is not None:
         verify_ticket_pr(github, ticket, pr, marker)
         if not reconcile_only and pr["state"] == "open" and pr.get("title") != title:
+            github.check_publisher(commit)
             pr = github.update_title(pr["number"], title)
             verify_ticket_pr(github, ticket, pr, marker)
         return publication_result(db, ticket_id, mandate, pr)
@@ -118,36 +119,41 @@ def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False
         raise Rejected("PR creation outcome is uncertain; use reconcile")
 
     branch = github.ref(mandate["branch"], missing=True)
-    if branch is not None and branch != commit:
+    previous_branch = ticket["previous_branch_sha"]
+    if branch is not None and branch not in (commit, previous_branch):
         raise Rejected("ticket branch has an unexpected commit")
     plan = json_load(ticket["plan"]) if ticket["plan"] else None
     if commit and plan is None:
         raise Rejected("ticket commit has no inspected plan")
     stale = plan is not None and github.ref(mandate["base"]) != plan["base"]
-    if stale and branch is not None:
-        raise Rejected("base moved since diff inspection and the ticket branch exists")
     candidate = read_candidate(vela, ticket, mandate)
     if not commit or stale:
         replacement, text = prepare_plan(github, candidate)
         if plan is not None and not stale and replacement != plan:
             raise Rejected("the previously inspected diff or base changed")
-        if stale and (github.ref(mandate["branch"], missing=True) is not None or github.find_pr() is not None):
-            raise Rejected("cannot replace a stale plan with an existing branch or pull request")
+        if branch is not None:
+            github.verify_base_history(plan["base"], replacement["base"])
+        if github.ref(mandate["branch"], missing=True) != branch or github.find_pr() is not None:
+            raise Rejected("ticket branch or pull request changed during diff inspection")
         plan = replacement
+        previous_branch = branch
+        commit = github.prepare_commit(plan, text, ticket_id, previous_branch)
         with db:
-            db.execute("UPDATE ticket SET plan=?, commit_sha=NULL WHERE id=?", (json.dumps(plan), ticket_id))
-        commit = github.prepare_commit(plan, text, ticket_id)
-        with db:
-            db.execute("UPDATE ticket SET commit_sha=? WHERE id=?", (commit, ticket_id))
+            db.execute("UPDATE ticket SET plan=?, commit_sha=?, previous_branch_sha=? WHERE id=?",
+                       (json.dumps(plan), commit, previous_branch, ticket_id))
+    else:
+        github.check_publisher(commit)
 
     if github.ref(mandate["base"]) != plan["base"]:
         raise Rejected("base moved since diff inspection")
     if branch is None:
         github.create_branch(commit)
+    elif branch != commit:
+        github.advance_branch(previous_branch, commit)
     check_branch_and_base(github, mandate, plan, commit)
     # There is no GitHub PR-create idempotency key. Persist intent before the first attempt.
     with db:
-        db.execute("UPDATE ticket SET pr_attempted=1 WHERE id=?", (ticket_id,))
+        db.execute("UPDATE ticket SET pr_attempted=1, previous_branch_sha=NULL WHERE id=?", (ticket_id,))
     try:
         pr = github.create_pr(title, f"Documentation link repair requested in issue #{mandate['issue_number']}.\n\n{marker}")
     except UpstreamError as error:

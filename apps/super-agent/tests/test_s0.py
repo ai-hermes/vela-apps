@@ -102,6 +102,7 @@ class FakeGitHub:
         self.writes = []
         self.lose = None
         self.reject_pr = None
+        self.author_email = f"{POLICY.publisher_id}+fixture[bot]@users.noreply.github.com"
 
     def git(self, *args, raw=None):
         return subprocess.run(["git", "-C", str(self.path), *args], input=raw,
@@ -156,13 +157,20 @@ class FakeGitHub:
             return {"sha": tree}
         if path == "/git/commits" and method == "POST":
             self.result({}, "before_commit")
-            parent, = body["parents"]
-            commit = self.git("commit-tree", body["tree"], "-p", parent, "-m", body["message"]).decode().strip()
-            return {"sha": commit}
+            parents = [arg for parent in body["parents"] for arg in ("-p", parent)]
+            commit = self.git("commit-tree", body["tree"], *parents, "-m", body["message"]).decode().strip()
+            return {"sha": commit, "author": {"email": self.author_email}}
         if path == "/git/refs" and method == "POST":
             self.result({}, "before_branch")
             self.git("update-ref", body["ref"], body["sha"], "0" * 40)
             return self.result({}, "branch")
+        if path.startswith("/git/refs/heads/") and method == "PATCH":
+            assert body["force"] is False
+            ref = "refs/" + path.removeprefix("/git/refs/")
+            previous = self.git("rev-parse", ref).decode().strip()
+            self.git("merge-base", "--is-ancestor", previous, body["sha"])
+            self.git("update-ref", ref, body["sha"], previous)
+            return self.result({}, "advance_branch")
         if path.startswith("/pulls?"):
             query = parse_qs(urlsplit(path).query)
             assert query["state"] == ["all"]
@@ -328,7 +336,7 @@ class S0Test(unittest.TestCase):
                 self.publish(ticket, git)
         self.assert_publication(self.publish(ticket, git, reconcile_only=True, reset=True))
         self.assert_publication(self.publish(ticket, git))
-        self.assertEqual([path for _, path, _ in git.writes], ["/git/trees", "/git/commits", "/git/refs", "/pulls"])
+        self.assertEqual([path for _, path, _ in git.writes], ["/git/trees", "/git/commits", "/git/refs", "/git/commits", "/pulls"])
 
     def test_no_second_create_when_first_attempt_is_uncertain(self):
         ticket, git = self.start()
@@ -351,8 +359,8 @@ class S0Test(unittest.TestCase):
         self.assertEqual(self.ticket(ticket)["pr_attempted"], 0)
         self.assertEqual(git.writes, before)
         self.assert_publication(self.publish(ticket, git))
-        self.assertEqual(git.writes[len(before):][0][:2], ("POST", "/pulls"))
-        self.assertEqual(len(git.writes), len(before) + 1)
+        self.assertEqual([entry[:2] for entry in git.writes[len(before):]],
+                         [("POST", "/git/commits"), ("POST", "/pulls")])
 
     def test_definite_pr_create_failures_clear_intent_and_reuse_branch(self):
         ticket, git = self.start()
@@ -421,31 +429,59 @@ class S0Test(unittest.TestCase):
                                  (git.path / "README.md").read_bytes().replace(b"docs/stale.md", b"docs/guide.md"))
                 self.assertNotEqual(self.ticket(ticket)["plan"], old["plan"])
 
-    def test_stale_plan_with_branch_or_uncertain_pr_is_preserved(self):
+    def test_definite_rejection_recovers_after_base_moves_and_ref_response_is_lost(self):
         ticket, git = self.start()
-        git.lose = "branch"
-        with self.assertRaisesRegex(Rejected, "response lost"):
+        api = Mock(side_effect=UpstreamError("permission denied", http_status=403))
+        git.reject_pr = api
+        with self.assertRaisesRegex(UpstreamError, "permission denied"):
             self.publish(ticket, git)
         old = self.ticket(ticket)
-        pinned = git.git("rev-parse", "main").decode().strip()
-        git.git("commit", "--allow-empty", "-m", "Main advanced")
-        before = list(git.writes)
-        with self.assertRaisesRegex(Rejected, "ticket branch exists"):
+        self.assertEqual(old["pr_attempted"], 0)
+        branch = f"vela/{ticket}"
+        (git.path / "README.md").write_bytes(SOURCE + b"\r\nKeep this new line.\r\n")
+        git.git("commit", "-am", "Main advanced")
+        git.lose = "advance_branch"
+        with self.assertRaisesRegex(Rejected, "response lost"):
             self.publish(ticket, git)
-        self.assertEqual(self.ticket(ticket), old)
-        self.assertEqual(git.writes, before)
+        self.assertEqual(self.ticket(ticket)["previous_branch_sha"], old["commit_sha"])
+        self.assert_publication(self.publish(ticket, git))
+        self.assertEqual(git.git("rev-parse", branch + "^1"), git.git("rev-parse", "main"))
+        self.assertEqual(git.git("rev-parse", branch + "^2").decode().strip(), old["commit_sha"])
+        self.assertEqual(git.git("diff", "--name-only", "main", branch), b"README.md\n")
+        self.assertEqual(git.git("show", f"{branch}:README.md"),
+                         (git.path / "README.md").read_bytes().replace(b"docs/stale.md", b"docs/guide.md"))
+        self.assertIsNone(self.ticket(ticket)["previous_branch_sha"])
 
-        git.git("reset", "--hard", pinned)
+    def test_stale_plan_with_uncertain_pr_is_preserved(self):
+        ticket, git = self.start()
         git.lose = "before_pr"
         with self.assertRaisesRegex(Rejected, "response lost"):
             self.publish(ticket, git)
-        git.git("update-ref", "-d", f"refs/heads/vela/{ticket}")
+        old = self.ticket(ticket)
         git.git("commit", "--allow-empty", "-m", "Main advanced")
         before = list(git.writes)
         with self.assertRaisesRegex(Rejected, "outcome is uncertain"):
             self.publish(ticket, git)
-        self.assertEqual(self.ticket(ticket)["plan"], old["plan"])
+        self.assertEqual(self.ticket(ticket), old)
         self.assertEqual(git.writes, before)
+
+    def test_publisher_identity_is_checked_before_ref_and_pr_writes(self):
+        ticket, git = self.start()
+        author = git.author_email
+        git.author_email = "999+another[bot]@users.noreply.github.com"
+        with self.assertRaisesRegex(Rejected, "configured publisher bot"):
+            self.publish(ticket, git)
+        self.assertEqual([path for _, path, _ in git.writes], ["/git/trees", "/git/commits"])
+        git.author_email = author
+        git.lose = "branch"
+        with self.assertRaisesRegex(Rejected, "response lost"):
+            self.publish(ticket, git)
+        before = len(git.writes)
+        git.author_email = "999+another[bot]@users.noreply.github.com"
+        with self.assertRaisesRegex(Rejected, "configured publisher bot"):
+            self.publish(ticket, git)
+        self.assertEqual([path for _, path, _ in git.writes[before:]], ["/git/commits"])
+        self.assertEqual(git.prs, {})
 
     def test_dedicated_agent_required_for_dispatch_and_before_github_writes(self):
         ticket = self.ingest()["ticket"]
