@@ -80,3 +80,50 @@ ALTER TABLE personal_agent.memories FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS memory_owner ON personal_agent.memories;
 CREATE POLICY memory_owner ON personal_agent.memories
   USING (user_id::text = current_setting('personal_agent.memory_user', true));
+
+CREATE TABLE IF NOT EXISTS personal_agent.schedules (
+  id uuid PRIMARY KEY,
+  tenant_id text NOT NULL,
+  agent_id uuid NOT NULL,
+  owner uuid NOT NULL,
+  cron text NOT NULL,
+  timezone text NOT NULL,
+  prompt text NOT NULL,
+  enabled boolean NOT NULL,
+  next_run_at timestamptz NOT NULL,
+  FOREIGN KEY (tenant_id, agent_id, owner) REFERENCES personal_agent.users (tenant_id, agent_id, id)
+);
+CREATE INDEX IF NOT EXISTS schedules_owner ON personal_agent.schedules (owner, id);
+CREATE INDEX IF NOT EXISTS schedules_due
+  ON personal_agent.schedules (tenant_id, agent_id, next_run_at, id) WHERE enabled;
+ALTER TABLE personal_agent.schedules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE personal_agent.schedules FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS schedule_owner ON personal_agent.schedules;
+CREATE POLICY schedule_owner ON personal_agent.schedules
+  USING (owner::text = current_setting('personal_agent.schedule_owner', true));
+DROP POLICY IF EXISTS schedule_worker ON personal_agent.schedules;
+CREATE POLICY schedule_worker ON personal_agent.schedules
+  USING (tenant_id = current_setting('personal_agent.scheduler_tenant', true)
+    AND agent_id::text = current_setting('personal_agent.scheduler_agent', true));
+
+CREATE TABLE IF NOT EXISTS personal_agent.schedule_runs (
+  schedule_id uuid NOT NULL,
+  scheduled_at timestamptz NOT NULL,
+  skipped_from timestamptz CHECK (skipped_from < scheduled_at),
+  tenant_id text NOT NULL,
+  agent_id uuid NOT NULL,
+  aggregate_id text NOT NULL,
+  request_id uuid NOT NULL UNIQUE,
+  prompt text NOT NULL,
+  callback_url text NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'failed')),
+  vela_id uuid,
+  failure text,
+  attempt_id uuid,
+  available_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (schedule_id, scheduled_at),
+  FOREIGN KEY (tenant_id, agent_id, aggregate_id)
+    REFERENCES personal_agent.aggregates (tenant_id, agent_id, aggregate_id)
+);
+CREATE INDEX IF NOT EXISTS schedule_runs_pending
+  ON personal_agent.schedule_runs (tenant_id, agent_id, available_at, request_id) WHERE status = 'pending';

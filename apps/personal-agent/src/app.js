@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { HttpError, json, parse, readJson, uuidPattern } from './http.js';
 import { createActorVerifier, createMemory } from './memory.js';
 import { createOidc } from './oidc.js';
+import { scheduleRoutes } from './scheduler.js';
 import { createSessions } from './store.js';
 import { createVela } from './vela.js';
 
@@ -17,6 +18,8 @@ export function createApp(pool, options) {
   const sessions = createSessions(pool, options);
   const vela = createVela(options);
   const memory = createMemory(pool, vela, createActorVerifier(options));
+
+  const schedules = scheduleRoutes(pool, options, sessions);
 
   return createServer(async (req, res) => {
     try {
@@ -33,6 +36,8 @@ export function createApp(pool, options) {
         oidc.assertWrite(req, user);
         if (url.search) throw new HttpError(400, 'unexpected query parameters');
       }
+
+      if (await schedules(req, res, url, user, oidc.assertWrite)) return;
 
       if (method === 'POST' && pathname === '/api/sessions/current') {
         await assertEmpty(req);

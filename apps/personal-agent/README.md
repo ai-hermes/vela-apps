@@ -17,7 +17,7 @@ Serve the browser routes over HTTPS with the configured public origin. The app u
 
 ## Browser API
 
-Start at `GET /auth/login`. After the signed OIDC callback, `GET /auth/session` returns a CSRF token. Browser requests use the app's HTTP-only session cookie, and `POST` requests also send `X-CSRF-Token`. `POST /auth/logout` revokes the app session. JSON bodies use `Content-Type: application/json`.
+Start at `GET /auth/login`. After the signed OIDC callback, `GET /auth/session` returns a CSRF token. Browser requests use the app's HTTP-only session cookie, and write requests also send `X-CSRF-Token`. `POST /auth/logout` revokes the app session. JSON bodies use `Content-Type: application/json`.
 
 | Method and path | Behavior |
 | --- | --- |
@@ -33,6 +33,21 @@ The app generates the aggregate ID and commits ownership before any upstream sub
 Rotation returns `409` while a submission reservation is active, when Vela reports queued or admitted requests, or when another submission starts during the Vela check. Retry with the same aggregate ID after those requests settle. The Vela check runs outside PostgreSQL transactions. Concurrent rotations of that aggregate yield one replacement and a `409` for the others. After rotation, the owner can read the old request history. The retired aggregate rejects new submissions and Actor memory calls. Requests addressed to another user's aggregate return `404`.
 
 Each attempt has a 75-second deadline and a 90-second database lease. If the app crashes or loses its response from Vela, retry with the same UUID and prompt while the aggregate is current. A crash may require waiting for the lease to expire. PostgreSQL stores the prompt hash and the app reuses the same aggregate-prefixed Vela idempotency key, so Vela can return the original request even if it accepted the first call before the failure. The app relies on client retries and Vela's idempotency contract. If rotation has happened, check the retired aggregate's history for an accepted request. P0 exposes explicit rotation. Automatic cadence, retention and account deletion are open policy decisions.
+
+### Schedules
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/schedules` | List the signed-in user's schedules. |
+| `POST /api/schedules` | Create a schedule with `{cron, timezone, prompt, enabled?}`. `enabled` defaults to `true`. |
+| `PATCH /api/schedules/:id` | Change any of `cron`, `timezone`, `prompt`, or `enabled`. |
+| `DELETE /api/schedules/:id` | Delete the schedule and stop producing future runs. |
+
+Use a five-field cron expression (minute, hour, day of month, month, day of week) and an IANA timezone such as `Asia/Kolkata`. Fixed-time jobs in a DST gap run at the first valid time later that day, if one exists. Fixed-time jobs in a repeated hour run at the first occurrence. Interval jobs skip the gap and can run in both occurrences of a repeated hour. Each run has a UTC slot.
+
+After downtime, each enabled schedule submits only its latest due slot. The run stores the first skipped slot in `skipped_from`; all cron occurrences from that instant up to the selected slot are skipped. Disabling or deleting a schedule stops future materialization. Editing its calendar or re-enabling it starts from the time of the edit. Already materialized runs keep their pinned prompt, aggregate, request ID and callback URL. A run pinned to a retired aggregate is marked `session_rotated` if Vela history has no accepted request with its key.
+
+This change provides schedule management and the dispatch engine. The follow-up adds the callback endpoint and starts the worker.
 
 ### Ownership schema
 

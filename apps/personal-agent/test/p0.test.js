@@ -256,6 +256,26 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
   const [oldId] = initial;
   const bobId = (await (await expect(api(second, bob, 'sessions/current', 'POST'), 200)).json()).session.aggregateId;
   assert.notEqual(oldId, bobId);
+  await t.test('schedule CRUD uses the authenticated owner and CSRF', async () => {
+    const input = { cron: '30 9 * * *', timezone: 'Asia/Kolkata', prompt: 'daily' };
+    await expect(api(first, alice, 'schedules', 'POST', { ...input, timezone: '+05:30' }), 400);
+    await expect(api(first, alice, 'schedules', 'POST', { ...input, cron: '0 0 30 2 *' }), 400);
+    const created = await expect(api(first, alice, 'schedules', 'POST', input), 201);
+    const { schedule } = await created.json();
+    assert.equal(schedule.enabled, true);
+    const list = async (user) => (await (await expect(api(second, user, 'schedules'), 200)).json()).schedules;
+    assert.deepEqual(await list(alice), [schedule]);
+    assert.deepEqual(await list(bob), []);
+    const target = `schedules/${schedule.id}`;
+    await expect(api(first, bob, target, 'PATCH', { enabled: false }), 404);
+    await expect(api(first, bob, target, 'DELETE'), 404);
+    await expect(api(first, { ...alice, csrf: '' }, target, 'PATCH', { enabled: false }), 403);
+    await expect(api(first, { ...alice, csrf: '' }, target, 'DELETE'), 403);
+    await expect(api(first, alice, target, 'PATCH', { enabled: false }), 200);
+    assert.equal((await list(alice))[0].enabled, false);
+    await expect(api(first, alice, target, 'DELETE'), 204);
+    assert.deepEqual(await list(alice), []);
+  });
   await expect(api(first, alice, path(bobId)), 404);
   await expect(api(first, bob, path(oldId, 'rotate'), 'POST'), 404);
   await expect(api(first, bob, path(oldId), 'POST', { requestId: randomUUID(), prompt: 'cross-user' }), 404);

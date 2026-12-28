@@ -11,6 +11,7 @@
     "test": "sh test/run.sh"
   },
   "dependencies": {
+    "croner": "11.2.0",
     "jose": "6.3.1",
     "openid-client": "6.9.1",
     "pg": "8.23.1",
