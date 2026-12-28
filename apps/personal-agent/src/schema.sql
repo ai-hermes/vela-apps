@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS personal_agent.aggregates (
   FOREIGN KEY (tenant_id, agent_id, user_id) REFERENCES personal_agent.users (tenant_id, agent_id, id)
 );
 
+ALTER TABLE personal_agent.aggregates ADD COLUMN IF NOT EXISTS submission_revision bigint NOT NULL DEFAULT 0;
+
 CREATE UNIQUE INDEX IF NOT EXISTS one_current_aggregate
   ON personal_agent.aggregates (user_id) WHERE retired_at IS NULL;
 CREATE INDEX IF NOT EXISTS user_aggregate_history

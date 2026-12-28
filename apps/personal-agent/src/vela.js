@@ -49,6 +49,19 @@ export function createVela({ velaUrl, tenantKey, adminToken, tenantId, agentId }
       if (result.request.requestId !== body.requestId) throw new HttpError(503, 'unexpected Vela response');
       return result;
     },
+    async hasActiveRequests(aggregateId) {
+      // Check queued first, so a request moving from queued to admitted cannot evade both queries.
+      for (const status of ['queued', 'admitted']) {
+        const query = new URLSearchParams({ aggregateId, status, limit: '1' });
+        const result = await call(`${agent}/requests?${query}`);
+        if (!Array.isArray(result.items) || result.items.some((item) => item.status !== status)) {
+          throw new HttpError(503, 'unexpected Vela request list');
+        }
+        for (const item of result.items) validateRequest(item, aggregateId);
+        if (result.items.length) return true;
+      }
+      return false;
+    },
     async list(aggregateId, cursor) {
       const query = new URLSearchParams({ aggregateId });
       if (cursor) query.set('cursor', cursor);

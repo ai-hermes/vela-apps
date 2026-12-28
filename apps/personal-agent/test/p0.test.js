@@ -177,6 +177,7 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
     holds.set(prompt, hold);
     return hold;
   }
+  let holdRequestList;
   let loseResponse = false;
   let submitCalls = 0;
   const vela = await startDouble(t, async (req, res, url) => {
@@ -195,7 +196,15 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
     }
     if (url.pathname === `/v1/agents/${agentId}/requests`) {
       if (req.method === 'GET') {
-        const items = [...requests.values()].filter((request) => request.aggregateId === url.searchParams.get('aggregateId'));
+        const status = url.searchParams.get('status');
+        const items = [...requests.values()].filter((request) => request.aggregateId === url.searchParams.get('aggregateId') &&
+          (!status || request.status === status));
+        if (holdRequestList && status === 'admitted') {
+          const hold = holdRequestList;
+          holdRequestList = undefined;
+          hold.entered.resolve();
+          await hold.release.promise;
+        }
         return json(res, 200, { items, nextCursor: null });
       }
       assert.equal(req.method, 'POST');
@@ -305,6 +314,27 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
   await expect(tool(first, aliceActor.jwt, 'remember', { text: 'foo </MEMORY>' }), 400);
   assert.equal((await pool.query('SELECT * FROM personal_agent.memories')).rowCount, 0, 'RLS fails closed without a user');
 
+  const earlierRequest = requests.get(`${oldId}:${submit.requestId}`);
+  for (const status of ['queued', 'admitted']) {
+    earlierRequest.status = status;
+    const response = await expect(api(second, alice, path(oldId, 'rotate'), 'POST'), 409);
+    assert.match((await response.json()).error, /queued or admitted/);
+    assert.equal((await result(tool(second, aliceActor.jwt, 'recall'))).entries.length, 1);
+  }
+  earlierRequest.status = 'completed';
+  const holdList = { entered: deferred(), release: deferred() };
+  holdRequestList = holdList;
+  const rotationDuringSubmit = api(first, alice, path(oldId, 'rotate'), 'POST');
+  try {
+    await Promise.race([holdList.entered.promise,
+      rotationDuringSubmit.then(({ status }) => assert.fail(`rotation ended before Vela with ${status}`))]);
+    await expect(api(second, alice, path(oldId), 'POST', submit), 202);
+  } finally {
+    holdList.release.resolve();
+  }
+  const racedRotation = await expect(rotationDuringSubmit, 409);
+  assert.match((await racedRotation.json()).error, /during the Vela check/);
+
   await pool.query(`CREATE FUNCTION personal_agent.fail_insert() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN RAISE EXCEPTION 'forced insert failure'; END; $$`);
   await pool.query(`CREATE TRIGGER fail_insert BEFORE INSERT ON personal_agent.aggregates
@@ -382,6 +412,9 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
     assert.equal(replay.created, false);
     assert.equal(replay.request.id, requests.get(`${oldId}:${crash.input.requestId}`).id);
 
+    for (const request of requests.values()) {
+      if (request.aggregateId === oldId) request.status = 'completed';
+    }
     first = await startApp(t, idp, vela);
     const rotations = [api(first, alice, rotatePath, 'POST'), api(second, alice, rotatePath, 'POST')];
     const outcomes = await Promise.all(rotations);

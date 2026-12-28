@@ -46,7 +46,7 @@ export function createApp(pool, options) {
         const [, aggregateId, action] = path;
         if (method === 'POST' && action === 'rotate') {
           await assertEmpty(req);
-          return json(res, 201, { session: await sessions.rotate(user, aggregateId) });
+          return json(res, 201, { session: await sessions.rotate(user, aggregateId, vela.hasActiveRequests) });
         }
         if (method === 'GET' && action === 'requests') {
           await sessions.assertOwned(user, aggregateId);

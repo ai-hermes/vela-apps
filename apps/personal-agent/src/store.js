@@ -97,11 +97,25 @@ export function createSessions(pool, { tenantId, agentId }) {
         WHERE user_id = $1 AND aggregate_id = $2`, [await userIdFor(pool, user), aggregateId]);
       if (!rowCount) throw new HttpError(404, 'session not found');
     },
-    async rotate(user, aggregateId) {
-      return transaction(pool, async (db) => {
+    async rotate(user, aggregateId, hasActiveRequests) {
+      const scope = [tenantId, agentId, aggregateId];
+      async function check(db) {
         const userId = await lockCurrent(db, user, aggregateId);
-        if (await activeSubmissions(db, [tenantId, agentId, aggregateId])) {
+        if (await activeSubmissions(db, scope)) {
           throw new HttpError(409, 'session has submissions in flight; retry rotation');
+        }
+        const { rows: [{ submission_revision: revision }] } = await db.query(`SELECT submission_revision
+          FROM personal_agent.aggregates WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3`, scope);
+        return { userId, revision };
+      }
+      const snapshot = await transaction(pool, check);
+      if (await hasActiveRequests(aggregateId)) {
+        throw new HttpError(409, 'session has queued or admitted Vela requests; retry rotation after they settle');
+      }
+      return transaction(pool, async (db) => {
+        const { userId, revision } = await check(db);
+        if (revision !== snapshot.revision) {
+          throw new HttpError(409, 'session received a submission during the Vela check; retry rotation');
         }
         await db.query(`UPDATE personal_agent.aggregates SET retired_at = clock_timestamp()
           WHERE user_id = $1 AND aggregate_id = $2`, [userId, aggregateId]);
@@ -128,6 +142,8 @@ export function createSessions(pool, { tenantId, agentId }) {
           ON CONFLICT (tenant_id, agent_id, aggregate_id, request_id) DO UPDATE
           SET attempt_id = EXCLUDED.attempt_id, lease_until = EXCLUDED.lease_until`,
         [...key, promptHash, attemptId, submissionLease]);
+        await db.query(`UPDATE personal_agent.aggregates SET submission_revision = submission_revision + 1
+          WHERE tenant_id = $1 AND agent_id = $2 AND aggregate_id = $3`, scope);
       });
 
       let result;
