@@ -22,7 +22,7 @@ if (result.kind === 'event') {
 }
 ```
 
-Reuse the handler across requests. Supply the original HTTP body as a `Buffer` and either a `Headers` object or a header record. Signed requests use a five-minute timestamp window in either direction. URL verification can arrive without a signature and requires the verification token. Return the `challenge` result's `response` as HTTP 200 JSON within one second. Acknowledge processed events, duplicates and ignored actions with HTTP 200. Acknowledge card actions within three seconds. `FeishuWebhookError` indicates an invalid callback. Treat a deduplication store failure as retryable.
+Reuse the handler across requests. Supply the original HTTP body as a `Buffer` and either a `Headers` object or a header record, including Node HTTP/2 `req.headers`. The handler reads only the three signature headers. Signed requests use a five-minute timestamp window in either direction. URL verification can arrive without a signature and requires the verification token. Return the `challenge` result's `response` as HTTP 200 JSON within one second. Acknowledge processed events, duplicates and ignored actions with HTTP 200. Acknowledge card actions within three seconds. `FeishuWebhookError` indicates an invalid callback. Treat a deduplication store failure as retryable.
 
 `parseTextMessage` accepts direct text messages and group text messages whose `mentions` contain the supplied bot open ID. It strips that bot's mention placeholders and preserves other mentions. The webhook returns `kind: 'approval'` with `eventId`, `decision`, `businessId`, `openId` and `unionId` for this package's buttons. The caller decides whether the operator may approve or reject the business record.
 
@@ -51,6 +51,8 @@ await client.sendCard({ ...to, card: createApprovalCard({ businessId, text: '请
 ```
 
 Set `platform: 'lark'` for the international API. Sends return the message API's `data`. All three methods accept `uuid` (up to 50 characters). Reuse it when retrying the same send within Feishu's one-hour idempotency window, and choose a fresh value for each new message. The client coalesces token requests in one instance and refreshes up to five minutes before the API-reported expiry.
+
+If an early refresh fails, the client can still use the cached token until its expiry. Send errors `99991663` and `99991665` clear the rejected token from the cache so a subsequent call can refresh it. Failed sends return the error to the caller without an automatic retry. See the [Feishu](https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code) and [Lark](https://open.larksuite.com/document/ukTMukTMukTM/ugjM14COyUjL4ITN) API error codes.
 
 Run `pnpm --filter @vela/feishu test` for offline tests.
 

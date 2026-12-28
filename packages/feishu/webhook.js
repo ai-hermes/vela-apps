@@ -3,6 +3,9 @@ import { parseApprovalAction } from './messages.js';
 
 const replayWindowMs = 5 * 60 * 1000;
 const retentionMs = 24 * 60 * 60 * 1000;
+const callbackHeaderNames = new Set([
+  'x-lark-signature', 'x-lark-request-timestamp', 'x-lark-request-nonce',
+]);
 
 export class FeishuWebhookError extends Error {}
 
@@ -44,9 +47,16 @@ export function createFeishuWebhook({ encryptKey, verificationToken, store = new
   const key = createHash('sha256').update(encryptKey).digest();
   const tokenHash = createHash('sha256').update(verificationToken).digest();
 
-  return async function handleWebhook(rawBody, requestHeaders) {
+  return async function handleWebhook(rawBody, requestHeaders = {}) {
     if (!Buffer.isBuffer(rawBody)) throw new TypeError('Expected a Buffer of the original request body');
-    const headers = new Headers(requestHeaders);
+    let headers = requestHeaders;
+    if (!(headers instanceof Headers)) {
+      const entries = requestHeaders[Symbol.iterator]
+        ? Array.from(requestHeaders).filter(([name]) => callbackHeaderNames.has(String(name).toLowerCase()))
+        : Object.keys(requestHeaders).filter(name => callbackHeaderNames.has(name.toLowerCase()))
+          .map(name => [name, requestHeaders[name]]);
+      headers = new Headers(entries);
+    }
     const signature = headers.get('X-Lark-Signature');
     if (signature !== null) {
       const timestamp = headers.get('X-Lark-Request-Timestamp');

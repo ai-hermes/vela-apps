@@ -42,6 +42,29 @@ test('verifies raw bytes and parses a direct text message', async () => {
   });
 });
 
+test('verifies Node HTTP/2 headers without reading pseudo-headers', async () => {
+  const raw = envelope('http2', message);
+  const headers = Object.assign(Object.create(null), {
+    ':method': 'POST', ':path': '/callbacks',
+    ...Object.fromEntries(Object.entries(sign(raw)).map(([name, value]) => [name.toLowerCase(), value])),
+  });
+  Object.defineProperty(headers, ':authority', {
+    enumerable: true,
+    get() { throw new Error('Pseudo-header was read'); },
+  });
+  assert.equal((await handler()(raw, headers)).kind, 'event');
+  await assert.rejects(handler()(Buffer.concat([raw, Buffer.from(' ')]), headers), /signature/);
+});
+
+test('accepts header tuples and rejects duplicate signature fields', async () => {
+  const raw = envelope('tuples', message);
+  const signed = sign(raw);
+  const headers = Object.entries(signed);
+  assert.equal((await handler()(raw, headers)).kind, 'event');
+  headers.push(['x-lark-signature', signed['X-Lark-Signature']]);
+  await assert.rejects(handler()(raw, headers), /signature/);
+});
+
 test('rejects tampering, missing signatures, and stale or future timestamps before deduplication', async () => {
   const handle = handler();
   const raw = envelope('direct', message);
