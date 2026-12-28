@@ -21,12 +21,16 @@ test('recoverable scheduler across replicas with PostgreSQL and a Vela HTTP doub
   const requests = new Map();
   const calls = [];
   let dropResponse = false;
+  let agentEnabled = true;
+  let agentMissing = false;
+  let submitStatus;
   let pause;
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
-    const respond = (value) => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+    const respond = (value, status = 200) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
     if (url.pathname === `/v1/agents/${agentId}`) {
-      return respond({ agent: { id: agentId, tenantId, isolationPolicy: 'dedicated', enabled: true } });
+      if (agentMissing) return respond({ error: 'agent not found' }, 404);
+      return respond({ agent: { id: agentId, tenantId, isolationPolicy: 'dedicated', enabled: agentEnabled } });
     }
     if (req.method === 'GET') {
       return respond({ items: [...requests.values()].filter((request) => request.aggregateId === url.searchParams.get('aggregateId') &&
@@ -37,6 +41,8 @@ test('recoverable scheduler across replicas with PostgreSQL and a Vela HTTP doub
     const payload = JSON.parse(Buffer.concat(chunks));
     calls.push(payload);
     const prior = requests.get(payload.requestId);
+    if (!prior && payload.callbackUrl !== callbackUrl) return respond({ error: 'callback endpoint not registered' }, 400);
+    if (!prior && submitStatus) return respond({ error: 'admission unavailable' }, submitStatus);
     const request = prior ?? { ...payload, id: randomUUID(), agentId, tenantId, status: 'completed' };
     requests.set(payload.requestId, request);
     if (pause) {
@@ -149,6 +155,111 @@ test('recoverable scheduler across replicas with PostgreSQL and a Vela HTTP doub
     assert.equal((await runs(fresh))[0].aggregate_id, current);
     assert.equal((await runs(fresh))[0].status, 'accepted');
   });
+
+  await t.test('a mismatched callback URL fails durably without a retry or a lingering rotation lease', async () => {
+    const at = date('2026-02-01T01:00:00Z');
+    const id = await due(at);
+    const wrongUrl = 'https://personal.example:8443/api/vela/callback';
+    const misconfigured = createScheduler(pool, { ...options, callbackUrl: wrongUrl }, sessions, vela);
+    await misconfigured.scan(at);
+    await remove(id);
+    const before = calls.length;
+    assert.equal(await misconfigured.dispatch(), true);
+    const [run] = await runs(id);
+    assert.equal(run.status, 'failed');
+    assert.equal(run.failure, 'callback_endpoint_not_registered');
+    assert.equal(run.dispatch_attempts, 1);
+    assert.equal(run.attempt_id, null);
+    assert.equal(calls[before].callbackUrl, wrongUrl);
+    assert.equal(requests.has(calls[before].requestId), false);
+    await retry(id);
+    assert.equal(await second.dispatch(), false);
+    assert.equal(calls.length, before + 1);
+    current = (await sessions.rotate(alice, current, vela.hasActiveRequests)).aggregateId;
+  });
+
+  await t.test('missing or disabled Vela agents fail before the prompt is submitted', async () => {
+    const at = date('2026-02-01T02:00:00Z');
+    const before = calls.length;
+    for (const failure of ['vela_http_404', 'vela_agent_not_dedicated']) {
+      const id = await due(at);
+      await first.scan(at);
+      await remove(id);
+      agentMissing = failure === 'vela_http_404';
+      agentEnabled = false;
+      try {
+        assert.equal(await first.dispatch(), true);
+      } finally {
+        agentMissing = false;
+        agentEnabled = true;
+      }
+      const [run] = await runs(id);
+      assert.equal(run.status, 'failed');
+      assert.equal(run.failure, failure);
+    }
+    assert.equal(calls.length, before);
+  });
+
+  await t.test('quota and server errors back off across replicas and replay the same payload', async () => {
+    const at = date('2026-02-01T03:00:00Z');
+    const id = await due(at);
+    await first.scan(at);
+    await remove(id);
+    const before = calls.length;
+    let previousRetryAt;
+    for (const status of [429, 503]) {
+      submitStatus = status;
+      try {
+        assert.equal(await first.dispatch(), true);
+      } finally {
+        submitStatus = undefined;
+      }
+      const [run] = await runs(id);
+      assert.equal(run.status, 'pending');
+      assert.equal(run.last_dispatch_error, `vela_http_${status}`);
+      if (previousRetryAt) assert.ok(run.available_at - previousRetryAt >= 15_000);
+      previousRetryAt = run.available_at;
+      assert.equal(await second.dispatch(), false);
+      await retry(id);
+    }
+    assert.equal(await second.dispatch(), true);
+    const [run] = await runs(id);
+    assert.equal(run.status, 'accepted');
+    assert.equal(run.dispatch_attempts, 3);
+    assert.deepEqual(calls.slice(before), Array(3).fill(calls[before]));
+  });
+
+  for (const fault of ['repeated server errors', 'lost response on final attempt']) {
+    await t.test(`${fault} gets a final history lookup without another submission`, async () => {
+      const at = date('2026-02-01T04:00:00Z');
+      const id = await due(at);
+      await first.scan(at);
+      await remove(id);
+      const before = calls.length;
+      try {
+        for (let i = 0; i < 5; i++) {
+          dropResponse = i === 4 && fault === 'lost response on final attempt';
+          submitStatus = dropResponse ? undefined : 503;
+          assert.equal(await first.dispatch(), true);
+          await retry(id);
+        }
+        assert.equal(await second.dispatch(), true);
+      } finally {
+        dropResponse = false;
+        submitStatus = undefined;
+      }
+      assert.equal(calls.length, before + 5);
+      const [run] = await runs(id);
+      if (fault === 'lost response on final attempt') {
+        assert.equal(run.status, 'accepted');
+        assert.equal(run.vela_id, requests.get(calls[before].requestId).id);
+      } else {
+        assert.equal(run.status, 'failed');
+        assert.equal(run.failure, 'retry_exhausted:vela_http_503');
+      }
+      assert.equal(await first.dispatch(), false);
+    });
+  }
 
   await t.test('IANA offsets and both DST transitions retain deterministic UTC slots', async () => {
     const cases = [

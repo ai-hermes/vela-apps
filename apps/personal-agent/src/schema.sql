@@ -125,6 +125,9 @@ CREATE TABLE IF NOT EXISTS personal_agent.schedule_runs (
   FOREIGN KEY (tenant_id, agent_id, aggregate_id)
     REFERENCES personal_agent.aggregates (tenant_id, agent_id, aggregate_id)
 );
+ALTER TABLE personal_agent.schedule_runs
+  ADD COLUMN IF NOT EXISTS dispatch_attempts integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS last_dispatch_error text;
 CREATE INDEX IF NOT EXISTS schedule_runs_pending
   ON personal_agent.schedule_runs (tenant_id, agent_id, available_at, request_id) WHERE status = 'pending';
 
