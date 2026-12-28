@@ -11,7 +11,10 @@ const agent = { id: 'synthetic-agent', name: 'Synthetic Docs', enabled: true, is
 const key = 'synthetic-tenant-key';
 
 export function fakeVela(zip: Buffer) {
-  const artifacts = new Map<string, { id: string; tenantId: string; name: string; state: string; mediaType: string; digest: string; size: number; uri: string }>();
+  const artifacts = new Map<string, {
+    id: string; tenantId: string; name: string; state: string; mediaType: string; digest: string;
+    size: number; uri: string; requestId: string; updatedAt: string;
+  }>();
   interface RequestRow {
     id: string; agentId: string; tenantId: string; aggregateId: string; requestId: string; prompt: string; promptPreview: string;
     status: string; createdAt: string; answer?: { text: string }; producedArtifacts?: Array<{ artifact: unknown; ref: unknown }>;
@@ -30,7 +33,7 @@ export function fakeVela(zip: Buffer) {
     } else {
       const id = randomUUID();
       const ref = { uri: `vela-artifact://artifacts/synthetic-tenant/${id}`, name: 'release-notes.zip', mediaType: DOCS_MEDIA_TYPE, digest: `sha256:${digest(zip)}`, size: zip.length };
-      const artifact = { id, tenantId: row.tenantId, state: 'uploaded', ...ref };
+      const artifact = { id, tenantId: row.tenantId, requestId: row.id, updatedAt: row.createdAt, state: 'uploaded', ...ref };
       artifacts.set(id, artifact);
       row.answer = { text: 'Published the synthetic release notes.' };
       row.producedArtifacts = [{ artifact, ref }];
@@ -74,6 +77,16 @@ export function fakeVela(zip: Buffer) {
         return res.end(`event: request\ndata: ${JSON.stringify(row)}\n\n`);
       }
       if (row) return sendJson(res, 200, { request: row });
+    }
+    if (path === '/v1/artifacts' && req.method === 'GET') {
+      const listed = [...artifacts.values()].reverse().filter((artifact) => artifact.state === 'uploaded');
+      const start = Math.max(0, listed.findIndex((artifact) => artifact.id === url.searchParams.get('cursor')) + 1);
+      const limit = Number(url.searchParams.get('limit')) || 20;
+      const page = listed.slice(start, start + limit);
+      return sendJson(res, 200, {
+        items: page.map((artifact) => ({ artifact })),
+        nextCursor: start + page.length < listed.length ? page.at(-1)?.id : null,
+      });
     }
     const id = /^\/v1\/artifacts\/([a-z0-9-]+)(\/download-url)?$/.exec(path);
     const artifact = id && artifacts.get(id[1]!);

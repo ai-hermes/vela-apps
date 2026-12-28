@@ -30,7 +30,13 @@ interface VelaRequestDetail {
     aggregateId: string;
     agentId: string;
     status: string;
-    producedArtifacts?: Array<{ artifact: { id: string; tenantId?: string; state: string; mediaType?: string; digest?: string; expiresAt?: string }; ref: { uri: string } }>;
+    producedArtifacts?: Array<{
+      artifact: {
+        id: string; tenantId?: string; state: string; mediaType?: string; digest?: string;
+        expiresAt?: string; name?: string; size?: number; updatedAt?: string;
+      };
+      ref: { uri: string };
+    }>;
     [key: string]: unknown;
   };
 }
