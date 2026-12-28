@@ -169,19 +169,26 @@ packaged PoC plugin support the HTTPS and Service origins below.
   `http://127.0.0.1:<port>` origin matching the BFF listener, and a distinct
   `http://localhost:<port>` editor origin. Setting it in `studio.yaml` with
   the HTTPS example and `HOST=0.0.0.0` prevents Studio from starting.
-- The plugin also rejects non-loopback `studioOrigin`. It currently uses
-  that one value for the launch form's `Origin` check, browser return links,
-  and its `POST /api/studio/docs-editor-access` calls. #14 must enable the
-  public Studio HTTPS origin for the first two and a separate internal Studio
-  Service endpoint for the callback. With the editor's DNS egress closed,
-  configure that internal endpoint with the Studio Service ClusterIP on port
-  80. Update the endpoint if the Service is recreated with a different IP.
+- The packaged plugin rejects the manifest's public HTTPS `studioOrigin`
+  during startup, so scaling to one causes the editor pod to crash-loop.
+  The plugin uses `studioOrigin` for the launch form's `Origin` check,
+  browser return links, and `POST /api/studio/docs-editor-access`. The
+  editor policy excludes DNS egress and permits egress only to Studio pods,
+  which blocks a callback through the public Ingress hostname. #14 must
+  provide a separate callback URL using the Studio Service ClusterIP on
+  port 80, while preserving the public HTTPS origin for browser traffic.
+  Update the endpoint if the Service is recreated with a different IP.
 - Studio currently uses `STUDIO_DOCS_EDITOR_ORIGIN` for both the browser
   launch and BFF ZIP import/export. #14 must keep the public HTTPS origin
   for launches and let the BFF send ZIP traffic to
   `http://studio-editor.vela-studio.svc.cluster.local:4900` with the editor's
   public host identity and origin. The upstream host validates the request
   host and origin even on the cluster network.
+
+The current [#14 implementation in PR #32](https://github.com/ai-hermes/vela-apps/pull/32)
+is unmerged. It adds HTTPS origin validation and still uses those same
+origins for editor callbacks and BFF ZIP requests. Activation requires both
+internal URLs to be configurable independently of the browser origins.
 
 Once those contracts are available, update the bundle and `OA_PLUGINS` with
 the configuration names supplied by #14, set up OIDC and its egress, and
@@ -200,6 +207,13 @@ that controller and Studio BFF, and egress to the Studio BFF only. The plugin
 selects the callback path because NetworkPolicy filters peers and ports.
 The base DNS policy excludes the editor. If the controller has default-deny
 egress in its own namespace, allow its connections to both Services there.
+
+Keep kind/minikube acceptance open until a disposable cluster with an
+enforcing CNI passes the HTTPS launch, edit and ZIP round-trip through the
+example routes. Verify that the editor callback and BFF ZIP requests reach
+their internal Services, the Ingress controller reaches the permitted pods,
+and the policies block traffic from unrelated pods and editor egress to
+DNS and the Ingress controller.
 
 ### Domains and TLS
 

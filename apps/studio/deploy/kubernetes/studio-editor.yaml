@@ -15,7 +15,9 @@ metadata:
   name: studio-editor
   namespace: vela-studio
 spec:
-  # Set to 1 only after the Docs bridge can use the split origins (see README).
+  # At one replica the packaged loopback-only plugin rejects the public HTTPS
+  # Studio origin at startup and the pod crash-loops. Keep at 0 until #14
+  # separates the browser origin from the internal Studio callback URL.
   replicas: 0
   strategy:
     type: Recreate
@@ -51,8 +53,8 @@ spec:
               value: "1"
             - name: STUDIO_PUBLIC_URL
               value: https://studio.example.com
-            # This config keys off the public Studio origin for launch checks.
-            # The split-origin bridge must also take an internal callback URL.
+            # The public origin is for browser launch checks and return links.
+            # The callback needs a separate Studio Service ClusterIP on port 80.
             - name: OA_PLUGINS
               value: >-
                 [{"use":"/opt/vela/host-plugin.mjs","config":{"studioOrigin":"$(STUDIO_PUBLIC_URL)","secret":{"env":"STUDIO_DOCS_SECRET"}}}]
