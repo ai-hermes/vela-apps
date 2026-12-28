@@ -16,6 +16,10 @@ class Rejected(Exception):
         self.status = status
 
 
+class AssignmentPending(Rejected):
+    pass
+
+
 LIMIT = 256 * 1024
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]*"
 RELATIVE = rf"(?:{NAME}/)*{NAME}\.md"
@@ -58,6 +62,7 @@ class Policy:
     vela_tenant: str
     vela_agent: str
     vela_url: str
+    automation: str = "off"
 
     def __post_init__(self):
         if not (
@@ -69,6 +74,7 @@ class Policy:
             and positive(self.publisher_id)
             and self.requester_ids and all(map(positive, self.requester_ids))
             and self.vela_tenant and UUID.fullmatch(self.vela_agent)
+            and self.automation in ("off", "dispatch", "full")
         ):
             raise ValueError("invalid demo policy")
 
@@ -94,6 +100,15 @@ CREATE TABLE IF NOT EXISTS ticket (
 );
 CREATE TABLE IF NOT EXISTS delivery (
     guid TEXT PRIMARY KEY, event TEXT NOT NULL, digest TEXT NOT NULL, receipt TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    ticket_id TEXT PRIMARY KEY NOT NULL REFERENCES ticket(id),
+    body TEXT NOT NULL, attempted INTEGER NOT NULL DEFAULT 0, comment_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS worker_progress (
+    ticket_id TEXT PRIMARY KEY NOT NULL REFERENCES ticket(id),
+    stage TEXT NOT NULL, failures INTEGER NOT NULL, next_run REAL,
+    error TEXT
 );
 """
 
@@ -252,6 +267,8 @@ def read_candidate(vela, ticket, mandate):
     request = vela.request(ticket["assignment_id"])
     if verify_assignment(request, ticket["id"], mandate) != ticket["assignment_id"]:
         raise Rejected("Vela assignment ID mismatch")
+    if request.get("status") in ("queued", "admitted"):
+        raise AssignmentPending("Vela assignment has no completed answer")
     if request.get("status") != "completed":
         raise Rejected("Vela assignment has no completed answer")
     text = object_at(request, "answer").get("text")
