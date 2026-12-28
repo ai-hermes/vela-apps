@@ -76,6 +76,20 @@ python3 main.py --config demo.json --db state.sqlite3 reconcile "$ticket"
 
 After verifying a PR, `publish` and `reconcile` include `issue_url`, `pr_url` and `issue_reply`. The operator opens `issue_url` and manually posts `issue_reply` if the link has yet to be shared. The app has no issue-comment or merge endpoint.
 
+## Local operator console
+
+Set `S0_CONSOLE_TOKEN` to a long, random secret in the operator environment and start the console with the same configuration and database you use for the CLI.
+
+```sh
+python3 main.py --config demo.json --db state.sqlite3 console --port 8765
+```
+
+Open `http://127.0.0.1:8765/` and use `operator` as the username and the console token as the password. The console listens on IPv4 loopback and uses local HTTP. Use the printed address and keep the listener local. The browser sends Basic authentication on each request. Use a private browsing window if you want the browser to discard its cached login when you close it.
+
+The Ticket list shows stored assignment and PR state, along with any error from the latest console action. It shows 50 tickets per page, newest first, and reads only from the local database. Detail pages fetch live request status and any Vela error for assigned tickets when `S0_VELA_TOKEN` is set. They also show stored trigger and delivery metadata, including redeliveries associated with the Ticket. The intake stores digests and receipts for webhook deliveries. The console saves the latest action outcome and the latest `check-answer` outcome for each Ticket locally. CLI action errors appear in the invoking terminal.
+
+Set `S0_VELA_TOKEN` for dispatch and answer checking. Publish requires both `S0_VELA_TOKEN` and `S0_GITHUB_TOKEN`. Reconciliation and reset require `S0_GITHUB_TOKEN`. The console and CLI share the database's process lock. Reset requires a separate confirmation in the Ticket detail. Review the risk below before confirming.
+
 ## Retry and reconciliation
 
 - Intake verifies HMAC-SHA256 over the exact request bytes. It deduplicates delivery IDs and detects conflicting reuses. The unique repository/comment identity prevents a redelivery under a different delivery ID from changing the original Gate decision or creating another Ticket. Edited comments, PR threads, bots and users outside the numeric allowlist cannot authorize work.
