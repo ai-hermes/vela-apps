@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { Pool } from 'pg';
+import { withOwner } from '../src/scheduler.js';
 
 const tenantId = 'same-tenant';
 const agentId = randomUUID();
@@ -91,9 +93,10 @@ async function identityDouble(t) {
   };
 }
 
-async function startApp(t, idp, velaUrl) {
+async function startApp(t, idp, velaUrl, callbackSecret) {
   const child = spawn(process.execPath, ['src/index.js'], { env: {
     ...process.env, HOST: '127.0.0.1', PORT: '0', PERSONAL_DATABASE_URL: process.env.PERSONAL_TEST_DATABASE_URL,
+    PERSONAL_VELA_CALLBACK_SECRET: callbackSecret,
     PERSONAL_DATABASE_POOL_MAX: '2',
     PERSONAL_ALLOW_HTTP_LOOPBACK: '1', PERSONAL_PUBLIC_URL: publicUrl, PERSONAL_OIDC_ISSUER: idp.provider,
     PERSONAL_OIDC_CLIENT_ID: clientId, PERSONAL_OIDC_CLIENT_SECRET: clientSecret,
@@ -180,6 +183,8 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
   let holdRequestList;
   let loseResponse = false;
   let submitCalls = 0;
+  let detailCalls = 0;
+  let detailUnavailable = false;
   const vela = await startDouble(t, async (req, res, url) => {
     if (url.pathname === '/admin/v1/actor-bindings/lookup') {
       assert.equal(req.headers.authorization, 'Bearer admin-secret');
@@ -209,7 +214,7 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
       }
       assert.equal(req.method, 'POST');
       const { prompt, requestId, aggregateId, ...extra } = JSON.parse(await body(req));
-      assert.deepEqual(extra, {});
+      assert.deepEqual(extra, prompt.startsWith('scheduled notification for ') ? { callbackUrl: `${publicUrl}/api/vela/callback` } : {});
       assert.ok(requestId.startsWith(`${aggregateId}:`));
       submitCalls++;
       const prior = requests.get(requestId);
@@ -228,7 +233,11 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
       return json(res, 202, { request, created: !prior });
     }
     const request = [...requests.values()].find(({ id }) => url.pathname === `/v1/requests/${id}`);
-    if (request) return json(res, 200, { request });
+    if (request) {
+      detailCalls++;
+      if (detailUnavailable) return res.writeHead(503).end();
+      return json(res, 200, { request });
+    }
     res.writeHead(404).end();
   });
 
@@ -473,6 +482,104 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
     assert.equal(fresh.request.aggregateId, current.aggregateId);
     assert.equal((await result(tool(restarted, replacementActor.jwt, 'forget', { ids: [preference.id] }))).deleted, 1);
     assert.deepEqual((await result(tool(restarted, replacementActor.jwt, 'recall'))).entries, []);
+
+    await t.test('worker submits with callback URL and reconciles signed deliveries to owner notifications', async () => {
+      const secret = 'test-callback-signing-secret';
+      const endpointId = randomUUID();
+      const alicePrompt = 'scheduled notification for Alice';
+      const bobPrompt = 'scheduled notification for Bob';
+      const hold = holdResponse(alicePrompt);
+      async function schedule(user, subject, prompt) {
+        const response = await expect(api(restarted, user, 'schedules', 'POST', { cron: '0 0 1 1 *', timezone: 'UTC', prompt }), 201);
+        const { schedule: item } = await response.json();
+        await withOwner(pool, { tenantId, agentId }, { issuer: idp.provider, subject }, (db) => db.query(`UPDATE personal_agent.schedules
+          SET next_run_at = date_trunc('minute', now()) WHERE id = $1`, [item.id]));
+        return item.id;
+      }
+      const aliceSchedule = await schedule(alice, 'alice', alicePrompt);
+      const bobSchedule = await schedule(bob, 'bob', bobPrompt);
+      const worker = await startApp(t, idp, vela, secret);
+      const listener = await startApp(t, idp, vela, secret);
+      const list = async (user) => (await (await expect(api(restarted, user, 'notifications'), 200)).json()).notifications;
+      function deliver(payload, { key = secret, age = 0, tamper = false, deliveryId = payload.id } = {}) {
+        const timestamp = String(Math.floor(Date.now() / 1000) - age);
+        const raw = JSON.stringify(payload, null, 2);
+        const signature = createHmac('sha256', key).update(`${timestamp}.${raw}`).digest('hex');
+        return fetch(`${listener.url}/api/vela/callback`, { method: 'POST', body: tamper ? `${raw} ` : raw, headers: {
+          'Content-Type': 'application/json', 'X-Vela-Event': payload.event, 'X-Vela-Endpoint-Id': endpointId,
+          'X-Vela-Delivery-Id': deliveryId, 'X-Vela-Timestamp': timestamp, 'X-Vela-Signature': `v1=${signature}`,
+        } });
+      }
+      function event(type, request) {
+        const { id, tenantId, agentId, aggregateId, requestId } = request ?? {};
+        return { id: randomUUID(), event: type, occurredAt: new Date().toISOString(), attempt: 1,
+          request: request && { id, tenantId, agentId, aggregateId, requestId } };
+      }
+      async function submitted(prompt) {
+        for (let i = 0; i < 200; i++) {
+          const request = [...requests.values()].find((item) => item.prompt === prompt);
+          if (request) return request;
+          await delay(100);
+        }
+        assert.fail(`worker never submitted ${prompt}`);
+      }
+      try {
+        await expect(deliver(event('callback.test')), 204);
+        const a = await submitted(alicePrompt);
+        const awaiting = event('request.waiting', a);
+        await expect(deliver(awaiting), 204);
+        assert.deepEqual(await list(alice), []);
+        const failed = event('request.failed', a);
+        await expect(deliver(failed, { key: 'wrong key' }), 401);
+        await expect(deliver(failed, { age: 301 }), 401);
+        await expect(deliver(failed, { tamper: true }), 401);
+        await expect(deliver(failed, { deliveryId: randomUUID() }), 400);
+        a.status = 'completed';
+        a.answer = { text: 'authoritative answer' };
+        const completion = event('request.completed', a);
+        detailUnavailable = true;
+        await expect(deliver(completion), 503);
+        detailUnavailable = false;
+        await Promise.all([expect(deliver(completion), 204), expect(deliver({ ...completion, attempt: 2 }), 204)]);
+        const before = detailCalls;
+        await expect(deliver({ ...completion, attempt: 3 }), 204);
+        assert.equal(detailCalls, before);
+        const outdated = event('request.waiting', a);
+        outdated.occurredAt = '2026-01-01T00:00:00Z';
+        await expect(deliver(outdated), 204);
+        const [notification] = await list(alice);
+        assert.equal((await list(alice)).length, 1);
+        assert.equal(notification.scheduleId, aliceSchedule);
+        assert.equal(notification.velaRequestId, a.id);
+        assert.equal(notification.status, 'completed');
+        assert.deepEqual(notification.result, a.answer);
+        assert.equal(notification.readAt, null);
+        assert.deepEqual(await list(bob), []);
+        const readPath = `notifications/${notification.id}/read`;
+        await expect(api(worker, bob, readPath, 'POST'), 404);
+        await expect(api(worker, { ...alice, csrf: '' }, readPath, 'POST'), 403);
+        const { notification: read } = await (await expect(api(worker, alice, readPath, 'POST'), 200)).json();
+        assert.ok(read.readAt);
+        await expect(deliver(event('request.waiting', a)), 204);
+        assert.deepEqual(await list(alice), [read]);
+        assert.deepEqual((await (await expect(api(worker, alice, readPath, 'POST'), 200)).json()).notification, read);
+        hold.release.resolve();
+        const b = await submitted(bobPrompt);
+        b.status = 'failed';
+        b.failure = { kind: 'actor_failed', reason: 'test failure' };
+        await expect(deliver(event('request.failed', b)), 204);
+        const [bobNotification] = await list(bob);
+        assert.equal((await list(bob)).length, 1);
+        assert.equal(bobNotification.scheduleId, bobSchedule);
+        assert.deepEqual(bobNotification.result, b.failure);
+        assert.deepEqual(await list(alice), [read]);
+        await expect(api(worker, alice, `notifications/${bobNotification.id}/read`, 'POST'), 404);
+      } finally {
+        detailUnavailable = false;
+        hold.release.resolve();
+        holds.delete(alicePrompt);
+      }
+    });
   } finally {
     for (const { hold } of slow) hold.release.resolve();
     await Promise.allSettled(pending);

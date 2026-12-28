@@ -127,3 +127,29 @@ CREATE TABLE IF NOT EXISTS personal_agent.schedule_runs (
 );
 CREATE INDEX IF NOT EXISTS schedule_runs_pending
   ON personal_agent.schedule_runs (tenant_id, agent_id, available_at, request_id) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS personal_agent.callback_receipts (
+  tenant_id text NOT NULL,
+  agent_id uuid NOT NULL,
+  delivery_id uuid NOT NULL,
+  PRIMARY KEY (tenant_id, agent_id, delivery_id)
+);
+
+CREATE TABLE IF NOT EXISTS personal_agent.notifications (
+  id uuid PRIMARY KEY,
+  owner uuid NOT NULL REFERENCES personal_agent.users (id),
+  schedule_id uuid NOT NULL,
+  vela_request_id uuid NOT NULL,
+  status text NOT NULL CHECK (status IN ('completed', 'failed')),
+  result jsonb,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  read_at timestamptz,
+  UNIQUE (owner, vela_request_id)
+);
+CREATE INDEX IF NOT EXISTS notifications_owner_created
+  ON personal_agent.notifications (owner, created_at DESC, id DESC);
+ALTER TABLE personal_agent.notifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE personal_agent.notifications FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS notification_owner ON personal_agent.notifications;
+CREATE POLICY notification_owner ON personal_agent.notifications
+  USING (owner::text = current_setting('personal_agent.schedule_owner', true));
