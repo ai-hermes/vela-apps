@@ -1,4 +1,8 @@
 import { useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
+import { DOCS_MEDIA_TYPE } from '../../../shared/docs-poc.ts';
+import { useAuthStore } from '@/stores/auth';
+import { useStudio } from '@/stores/studio';
 import { Check, ChevronDown, ChevronRight, Download, Info } from 'lucide-react';
 import { cn } from 'cn';
 import { downloadProducedArtifact } from '@/api/client';
@@ -411,6 +415,8 @@ export function NoticeBlock({ block }: { block: Extract<Block, { type: 'notice' 
 
 /** 请求终态携带的 Agent 产出文件。下载经 BFF，短期签名地址不进浏览器。 */
 export function ArtifactsBlock({ block }: { block: Extract<Block, { type: 'artifacts' }> }) {
+  const oidc = useAuthStore((state) => state.oidc);
+  const docsPoc = useStudio((state) => state.docsPoc);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
 
@@ -442,15 +448,22 @@ export function ArtifactsBlock({ block }: { block: Extract<Block, { type: 'artif
                   {!downloadable && <span> · {artifactStateLabel(item)}</span>}
                 </div>
               </div>
-              <Button
-                variant="outline"
-                size="xs"
-                disabled={!downloadable || busy !== null}
-                onClick={() => void download(item)}
-              >
-                <Download className="size-3" />
-                下载
-              </Button>
+              <div className="flex shrink-0 flex-wrap justify-end gap-2">
+                {oidc && docsPoc && downloadable && item.artifact.mediaType === DOCS_MEDIA_TYPE && (
+                  <Button asChild variant="outline" size="xs">
+                    <Link to={`/docs-poc/${encodeURIComponent(block.requestId)}/${encodeURIComponent(item.artifact.id)}`}>编辑文档</Link>
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={!downloadable || busy !== null}
+                  onClick={() => void download(item)}
+                >
+                  <Download className="size-3" />
+                  下载
+                </Button>
+              </div>
             </li>
           );
         })}

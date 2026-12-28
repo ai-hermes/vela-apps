@@ -12,6 +12,7 @@ import {
 interface StudioState {
   /** BFF 是否可用；不可用时显示连接错误 */
   available: boolean;
+  docsPoc: boolean;
   probed: boolean;
   busy: boolean;
   error: string | null;
@@ -88,6 +89,7 @@ export const useStudio = create<StudioState>((set, get) => {
 
   return {
     available: false,
+    docsPoc: false,
     probed: false,
     busy: false,
     error: null,
@@ -109,7 +111,7 @@ export const useStudio = create<StudioState>((set, get) => {
       try {
         const health = await studioApi.health();
         if (health?.status !== 'ok' || !health.schema) throw new Error('Invalid Studio health response');
-        set({ available: true, probed: true, error: null });
+        set({ available: true, docsPoc: health.docsPoc === true, probed: true, error: null });
       } catch {
         set({ available: false, probed: true, error: '无法连接 Studio 后端，请检查服务后重试。' });
       }
