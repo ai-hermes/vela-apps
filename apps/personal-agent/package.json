@@ -11,7 +11,7 @@
     "test": "sh test/run.sh",
     "build": "vite build web",
     "typecheck": "tsc --project web/tsconfig.json",
-    "test:web": "node --test web/static.test.js"
+    "test:web": "node --test web/*.test.js"
   },
   "dependencies": {
     "jose": "6.3.1",

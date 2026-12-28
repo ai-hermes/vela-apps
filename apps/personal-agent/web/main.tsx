@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { api, ApiError, message, sessionPath, type AgentRequest, type RequestPage, type Session, type Submission } from './api';
+import { api, ApiError, authSession, createWriter, message, replacementSession, sessionPath, sessionWasRotated, submitPrompt,
+  type AgentRequest, type PendingSubmission, type RequestPage, type Session, type Writer } from './api';
 import { RequestCard } from './RequestList';
 import './styles.css';
 
@@ -41,35 +42,45 @@ function Conversation({ session, composer }: { session: Session; composer?: (add
   </>;
 }
 
-function Composer({ session, csrfToken, onRequest, onRotate }: {
-  session: Session; csrfToken: string; onRequest: (request: AgentRequest) => void; onRotate: (session: Session) => void;
+function Composer({ session, write, pending, setPending, onRequest, onRotate, onStaleSession }: {
+  session: Session; write: Writer; pending: PendingSubmission | undefined;
+  setPending: (pending: PendingSubmission | undefined) => void;
+  onRequest: (request: AgentRequest) => void; onRotate: (session: Session) => void;
+  onStaleSession: () => Promise<void>;
 }) {
-  const [prompt, setPrompt] = useState('');
-  const [pending, setPending] = useState<Submission>();
+  const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [rotating, setRotating] = useState(false);
   const [problem, setProblem] = useState('');
   const [rotationError, setRotationError] = useState('');
+  const [needsLogin, setNeedsLogin] = useState(false);
+  const prompt = pending?.body.prompt ?? draft;
+  const retiredRetry = pending !== undefined && pending.session.aggregateId !== session.aggregateId;
   const tooLong = new TextEncoder().encode(prompt.trim()).length > 64 * 1024;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || confirm || rotating || !prompt.trim() || tooLong) return;
-    const body = pending ?? { requestId: crypto.randomUUID(), prompt };
-    setPending(body);
+    if (busy || confirm || rotating || retiredRetry || !prompt.trim() || tooLong) return;
+    const submission = pending ?? { session, body: { requestId: crypto.randomUUID(), prompt } };
+    setPending(submission);
     setBusy(true);
     setProblem('');
+    setNeedsLogin(false);
     try {
-      const { request } = await api<{ request: AgentRequest }>(`${sessionPath(session)}/requests`, { csrfToken, body });
-      onRequest({ ...request, prompt: body.prompt });
+      const { request } = await submitPrompt(write, submission);
+      onRequest({ ...request, prompt: submission.body.prompt });
       setPending(undefined);
-      setPrompt('');
+      setDraft('');
     } catch (error) {
       setProblem(message(error));
-      const retryable = !(error instanceof ApiError) || error.status >= 500 || error.status === 429 ||
-        (error.status === 409 && error.message.includes('already in flight'));
-      if (!retryable) setPending(undefined);
+      setNeedsLogin(error instanceof ApiError && error.status === 401);
+      if (sessionWasRotated(error)) {
+        await onStaleSession();
+      } else if (!pending && error instanceof ApiError && [400, 409, 413, 422].includes(error.status) &&
+        !error.message.includes('already in flight')) {
+        setPending(undefined);
+      }
     } finally { setBusy(false); }
   }
 
@@ -77,11 +88,12 @@ function Composer({ session, csrfToken, onRequest, onRotate }: {
     setRotating(true);
     setRotationError('');
     try {
-      const { session: replacement } = await api<{ session: Session }>(`${sessionPath(session)}/rotate`, { csrfToken });
+      const { session: replacement } = await write<{ session: Session }>(`${sessionPath(session)}/rotate`, { session });
       onRotate(replacement);
     } catch (error) {
       setRotationError(message(error));
       setConfirm(false);
+      if (sessionWasRotated(error)) await onStaleSession();
     } finally { setRotating(false); }
   }
 
@@ -100,14 +112,17 @@ function Composer({ session, csrfToken, onRequest, onRotate }: {
     {rotationError && <p role="alert" className="mb-3">{rotationError}</p>}
     <form onSubmit={submit} className="space-y-3 rounded-xl border border-line p-4">
       <label htmlFor="prompt" className="block font-semibold">Prompt</label>
-      <textarea id="prompt" rows={3} value={prompt} onChange={(event) => setPrompt(event.target.value)}
+      <textarea id="prompt" rows={3} value={prompt} onChange={(event) => setDraft(event.target.value)}
         readOnly={!!pending} placeholder="What would you like help with?" className="block w-full resize-y rounded-lg border border-line p-3" />
       <div className="flex flex-wrap items-center gap-3">
-        <button className="primary" disabled={!prompt.trim() || tooLong || busy || confirm}>{busy ? 'Sending…' : pending ? 'Retry submission' : 'Send'}</button>
-        {pending && !busy && <button type="button" onClick={() => { setPending(undefined); setProblem(''); setPrompt(''); }}>Discard retry</button>}
+        <button className="primary" disabled={!prompt.trim() || tooLong || busy || confirm || retiredRetry}>{busy ? 'Sending…' : pending ? 'Retry submission' : 'Send'}</button>
+        {pending && !busy && <button type="button" onClick={() => { setPending(undefined); setProblem(''); setDraft(''); setNeedsLogin(false); }}>Discard retry</button>}
         {tooLong && <p role="alert">Keep the prompt under 64 KiB.</p>}
       </div>
-      {problem && <p role="alert">{problem}{pending && ' Retry to reuse the same request ID and prompt.'}</p>}
+      {retiredRetry
+        ? <p role="alert">This submission belongs to the retired conversation. Check History for its outcome, then discard the retry to start a new prompt.</p>
+        : problem && <p role="alert">{problem}{pending && ' Retry to reuse the same request ID and prompt.'}</p>}
+      {needsLogin && <a href="/auth/login" target="_blank" rel="noopener">Sign in again in a new tab</a>}
     </form>
   </>;
 }
@@ -145,17 +160,26 @@ function History({ current }: { current: Session }) {
   </>;
 }
 
-function Workspace({ csrfToken, initial }: { csrfToken: string; initial: Session }) {
+function Workspace({ write, initial }: { write: Writer; initial: Session }) {
   const [session, setSession] = useState(initial);
+  const [pending, setPending] = useState<PendingSubmission>();
   const [history, setHistory] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [problem, setProblem] = useState('');
+  const [sessionNotice, setSessionNotice] = useState('');
+
+  async function refreshCurrent() {
+    try {
+      setSession(await replacementSession(session));
+      setSessionNotice('The conversation was rotated in another tab. The current conversation is now open.');
+    } catch (error) { setSessionNotice(`Could not open the current conversation. ${message(error)}`); }
+  }
 
   async function logout() {
     setSigningOut(true);
     setProblem('');
     try {
-      await api('/auth/logout', { csrfToken });
+      await write('/auth/logout', { session });
       window.location.replace('/signed-out');
     } catch (error) { setProblem(message(error)); setSigningOut(false); }
   }
@@ -169,13 +193,15 @@ function Workspace({ csrfToken, initial }: { csrfToken: string; initial: Session
     </header>
     <main className="mx-auto max-w-3xl px-5 py-6 sm:py-10">
       {problem && <p role="alert" className="mb-3">{problem}</p>}
+      {sessionNotice && <p role="status" className="mb-3">{sessionNotice}</p>}
       <nav aria-label="Workspace" className="mb-6 flex flex-wrap gap-2">
         <button aria-pressed={!history} onClick={() => setHistory(false)}>Conversation</button>
         <button aria-pressed={history} onClick={() => setHistory(true)}>History</button>
       </nav>
       <div hidden={history}>
         <Conversation key={session.aggregateId} session={session} composer={(onRequest) =>
-          <Composer session={session} csrfToken={csrfToken} onRequest={onRequest} onRotate={setSession} />} />
+          <Composer session={session} write={write} pending={pending} setPending={setPending} onRequest={onRequest}
+            onRotate={(replacement) => { setSession(replacement); setSessionNotice(''); }} onStaleSession={refreshCurrent} />} />
       </div>
       {history && <History current={session} />}
     </main>
@@ -183,23 +209,25 @@ function Workspace({ csrfToken, initial }: { csrfToken: string; initial: Session
 }
 
 function App() {
-  const [ready, setReady] = useState<{ session: Session; csrfToken: string }>();
+  const [ready, setReady] = useState<{ session: Session; write: Writer }>();
   const [problem, setProblem] = useState('');
   const signedOut = window.location.pathname === '/signed-out';
 
   async function start() {
     setProblem('');
     try {
-      const { csrfToken } = await api<{ csrfToken: string }>('/auth/session');
-      const { session } = await api<{ session: Session }>('/api/sessions/current', { csrfToken });
-      setReady({ session, csrfToken });
+      const { csrfToken } = await authSession();
+      const write = createWriter(csrfToken);
+      const { session } = await write<{ session: Session }>('/api/sessions/current');
+      setReady({ session, write });
     } catch (error) {
-      if (!(error instanceof ApiError && error.status === 401)) setProblem(message(error));
+      if (error instanceof ApiError && error.status === 401) window.location.replace('/auth/login');
+      else setProblem(message(error));
     }
   }
   useEffect(() => { if (!signedOut) void start(); }, [signedOut]);
 
-  if (ready) return <Workspace csrfToken={ready.csrfToken} initial={ready.session} />;
+  if (ready) return <Workspace write={ready.write} initial={ready.session} />;
   return <main className="mx-auto max-w-3xl space-y-4 px-5 py-10">
     <h1>Personal Agent</h1>
     {signedOut ? <><p>You’re signed out.</p><a className="primary inline-block" href="/auth/login">Sign in</a></> :
