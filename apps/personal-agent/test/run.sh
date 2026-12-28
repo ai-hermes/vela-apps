@@ -2,7 +2,7 @@
 set -eu
 
 if [ -n "${PERSONAL_TEST_DATABASE_URL:-}" ]; then
-  exec node --test test/p0.test.js
+  exec node --test test/*.test.js
 fi
 
 container=$(docker run --rm -d \
@@ -22,4 +22,4 @@ docker exec "$container" psql -U postgres -v ON_ERROR_STOP=1 \
   -c 'CREATE DATABASE personal OWNER personal' >/dev/null
 address=$(docker port "$container" 5432/tcp)
 export PERSONAL_TEST_DATABASE_URL="postgresql://personal:local-personal-test@$address/personal"
-node --test test/p0.test.js
+node --test test/*.test.js
