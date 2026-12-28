@@ -90,6 +90,7 @@ export interface TemplateDto {
 }
 
 export interface ConsoleHealth {
+  docsPoc?: boolean;
   status: string;
   schema: string;
   vela: { base: string; reachable: boolean };

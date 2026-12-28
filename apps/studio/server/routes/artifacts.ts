@@ -53,11 +53,20 @@ async function downloadProducedArtifact(
 
   const requestId = idParam(rawRequestId);
   const artifactId = idParam(rawArtifactId);
+  const { artifact } = await ownedProducedArtifact(ctx, requestId, artifactId);
+  if (artifact.state !== 'uploaded') throw new HttpError(409, 'artifact is not uploaded');
+  const path = await producedDownloadPath(ctx, artifactId);
+  await relayVelaDownload(ctx.vela, res, path);
+}
+
+export async function ownedProducedArtifact(ctx: RouteContext, requestId: string, artifactId: string) {
   const request = (await ownedRequest(ctx, requestId)).request;
   const item = request.producedArtifacts?.find((entry) => entry?.artifact?.id === artifactId);
   if (!item) throw new HttpError(404, 'not found');
-  if (item.artifact.state !== 'uploaded') throw new HttpError(409, 'artifact is not uploaded');
+  return { request, artifact: item.artifact };
+}
 
+export async function producedDownloadPath(ctx: RouteContext, artifactId: string): Promise<string> {
   const intent = await velaJson<{ download?: { url?: string } }>(ctx.vela, {
     path: `/v1/artifacts/${encodeURIComponent(artifactId)}/download-url`,
     ...(ctx.ownerSubject ? { authMode: 'key' as const } : { cookie: ctx.cookie }),
@@ -72,7 +81,7 @@ async function downloadProducedArtifact(
   if (typeof path !== 'string' || !/^\/v1\/artifacts\/download\/[A-Za-z0-9._-]+$/.test(path) || path.includes('..')) {
     throw new HttpError(502, 'invalid artifact download URL');
   }
-  await relayVelaDownload(ctx.vela, res, path);
+  return path;
 }
 
 const KINDS = ['table', 'chart', 'report', 'file'] as const;

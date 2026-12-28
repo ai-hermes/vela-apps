@@ -3,6 +3,7 @@ import { openDb } from './db.ts';
 import { createApp } from './app.ts';
 import { createOidc } from './oidc.ts';
 import { startScheduler } from './scheduler.ts';
+import { docsPocConfig } from './routes/docs-poc.ts';
 import { applyConfigBundle } from './config.ts';
 
 /**
@@ -45,6 +46,7 @@ const config = {
   staticDir: process.env.STUDIO_STATIC_DIR,
 };
 
+const docsPoc = docsPocConfig(process.env);
 const db = await openDb({ connectionString: config.databaseUrl, schema: config.schema });
 
 const oidcIssuer = process.env.STUDIO_OIDC_ISSUER;
@@ -61,6 +63,7 @@ const oidc = oidcIssuer ? createOidc(db, {
 if (oidc && !config.velaKey) throw new Error('OIDC requires server-side VELA_TENANT_KEY');
 const app = createApp({
   oidc,
+  docsPoc,
   db,
   velaBase: config.velaBase,
   velaKey: config.velaKey,
