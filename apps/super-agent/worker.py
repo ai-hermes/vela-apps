@@ -5,11 +5,14 @@ import time
 
 from publisher import policy_check, publish, send_reply
 from s0 import AssignmentPending, Rejected, database, dispatch, load_ticket
-from services import GitHub, UpstreamError, Vela
+from services import GitHub, GitHubCredentialError, GitHubRateLimit, UpstreamError, Vela
 
 
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = 5
+VELA_POLL_SECONDS = 30
+RATE_LIMIT_SECONDS = 60
+MAX_RATE_LIMIT_SECONDS = 900
 MAX_FAILURES = 5
 
 NEXT_TICKET = """
@@ -61,6 +64,8 @@ class Worker:
         self.stop_file = db_path.with_suffix(db_path.suffix + ".stop")
         self.vela = Vela(GuardedAPI(vela_api, self.check_stop), policy.vela_tenant, policy.vela_agent)
         self.github_api = GuardedAPI(github_api, self.check_stop)
+        self.retry_github_at = 0
+        self.rate_limit_delay = RATE_LIMIT_SECONDS
 
     def check_stop(self):
         try:
@@ -82,6 +87,8 @@ class Worker:
             return False
         try:
             self.check_stop()
+            if self.clock() < self.retry_github_at:
+                return False
             with self.process_lock(self.db_path):
                 self.check_stop()
                 with database(self.db_path) as db:
@@ -91,6 +98,12 @@ class Worker:
                         return False
                     self.advance(db, row)
         except Stopped:
+            return False
+        except GitHubRateLimit as error:
+            now = self.clock()
+            self.retry_github_at = max(now + self.rate_limit_delay, now + error.retry_after, error.reset_at)
+            self.rate_limit_delay = min(self.rate_limit_delay * 2, MAX_RATE_LIMIT_SECONDS)
+            LOG.warning("%s; worker will retry in %.0f seconds", error, self.retry_github_at - now)
             return False
         return True
 
@@ -110,10 +123,10 @@ class Worker:
                 if result["state"] == "uncertain":
                     self.record(db, ticket_id, stage, failures, None, "PR creation outcome is uncertain")
                     return
-        except Stopped:
+        except (Stopped, GitHubCredentialError, GitHubRateLimit):
             raise
         except AssignmentPending:
-            self.record(db, ticket_id, stage, 0, self.clock() + POLL_SECONDS)
+            self.record(db, ticket_id, stage, 0, self.clock() + VELA_POLL_SECONDS)
             return
         except Rejected as error:
             self.retry(db, ticket_id, stage, failures, str(error))
@@ -121,6 +134,8 @@ class Worker:
         except (KeyError, TypeError, AttributeError, ValueError):
             self.retry(db, ticket_id, stage, failures, "invalid upstream response or stored Ticket")
             return
+        if stage != "dispatch":
+            self.rate_limit_delay = RATE_LIMIT_SECONDS
         with db:
             db.execute("DELETE FROM worker_progress WHERE ticket_id=?", (ticket_id,))
 

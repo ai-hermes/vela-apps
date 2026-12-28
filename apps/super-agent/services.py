@@ -32,6 +32,46 @@ class UpstreamError(Rejected):
         return self.unsent or self.http_status in (400, 401, 403, 404, 405, 413, 415, 422, 429)
 
 
+class GitHubCredentialError(UpstreamError):
+    pass
+
+
+class GitHubRateLimit(UpstreamError):
+    def __init__(self, *, http_status, retry_after=0, reset_at=0):
+        super().__init__(f"GitHub rate limit (HTTP {http_status})", http_status=http_status)
+        self.retry_after = retry_after
+        self.reset_at = reset_at
+
+
+def rate_limit_header(headers, name):
+    value = headers.get(name, "") if headers is not None else ""
+    return int(value) if re.fullmatch(r"[0-9]{1,12}", value) else 0
+
+
+def github_http_error(error):
+    if error.code == 401:
+        return GitHubCredentialError("GitHub rejected S0_GITHUB_TOKEN (HTTP 401); use a fresh token",
+                                     http_status=401)
+    if error.code not in (403, 429):
+        return None
+    headers = error.headers
+    exhausted = headers is not None and headers.get("X-RateLimit-Remaining") == "0"
+    retry_after = rate_limit_header(headers, "Retry-After")
+    reset_at = rate_limit_header(headers, "X-RateLimit-Reset") if exhausted else 0
+    if error.code == 403 and not (exhausted or retry_after):
+        # GitHub can identify a secondary limit in the body alone. Keep ordinary 403s ticket-local.
+        try:
+            data = json_load(error.read(4096))
+        except (OSError, HTTPException, ValueError, RecursionError):
+            return None
+        message = data.get("message") if isinstance(data, dict) else None
+        if not isinstance(message, str) or not any(
+            phrase in message.lower() for phrase in ("secondary rate limit", "api rate limit exceeded")
+        ):
+            return None
+    return GitHubRateLimit(http_status=error.code, retry_after=retry_after, reset_at=reset_at)
+
+
 class JsonAPI:
     def __init__(self, origin, token, *, github=False):
         url = urlsplit(origin)
@@ -41,6 +81,7 @@ class JsonAPI:
                 and origin == f"{url.scheme}://{url.netloc}" and token):
             raise ValueError("expected an API origin and credential")
         self.origin = origin
+        self.github = github
         self.headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
                         "User-Agent": "vela-super-agent-s0", "Content-Type": "application/json"}
         if github:
@@ -53,9 +94,13 @@ class JsonAPI:
         try:
             response = self.opener.open(request, timeout=10)
         except HTTPError as error:
-            error.close()
-            if missing and error.code == 404:
-                return None
+            with error:
+                if missing and error.code == 404:
+                    return None
+                if self.github:
+                    classified = github_http_error(error)
+                    if classified is not None:
+                        raise classified from None
             raise UpstreamError(f"upstream {method} returned HTTP {error.code}", http_status=error.code) from None
         except URLError as error:
             unsent = isinstance(error.reason, (gaierror, ConnectionRefusedError))

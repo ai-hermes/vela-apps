@@ -3,17 +3,20 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import Mock
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from main import process_lock
 from publisher import publish
 from s0 import database, ingest, load_ticket
-from services import UpstreamError
+from services import GitHubCredentialError, JsonAPI, UpstreamError
 from test_s0 import POLICY, SECRET, FakeGitHub, FakeVela, envelope, payload
-from worker import MAX_FAILURES, POLL_SECONDS, Worker
+from worker import MAX_FAILURES, POLL_SECONDS, RATE_LIMIT_SECONDS, VELA_POLL_SECONDS, Worker
 
 
 class Crash(BaseException):
@@ -70,14 +73,20 @@ class WorkerTest(unittest.TestCase):
         while self.worker().step():
             pass
 
-    def assert_finished_once(self):
+    def reject_github(self, status, *, headers=None, raw=b""):
+        api = JsonAPI("http://127.0.0.1:9000", "fixture", github=True)
+        api.opener = Mock()
+        api.opener.open.side_effect = HTTPError(api.origin, status, "fixture", headers or {}, BytesIO(raw))
+        return api
+
+    def assert_finished_once(self, *, pr_attempts=1):
         self.assertEqual(len(self.vela.requests), 1)
         self.assertEqual(len(self.git.prs), 1)
         self.assertEqual(len(self.git.comments), 1)
         body = f"Documentation link repair PR: https://github.com/{POLICY.repository}/pull/1"
         self.assertEqual(self.git.comments[0]["body"], body + f"\n\n<!-- vela-s0:ticket={self.ticket} -->")
         self.assertEqual(self.row("outbox")["comment_id"], self.git.comments[0]["id"])
-        self.assertEqual(sum(path == "/pulls" for _, path, _ in self.git.writes), 1)
+        self.assertEqual(sum(path == "/pulls" for _, path, _ in self.git.writes), pr_attempts)
         self.assertEqual(sum(path == "/issues/7/comments" for _, path, _ in self.git.writes), 1)
 
     def test_off_dispatch_and_full_with_restarts_and_vela_polling(self):
@@ -86,14 +95,18 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(self.vela.calls, [])
         self.assertTrue(self.worker("dispatch").step())
         self.assertFalse(self.worker("dispatch").step())
-        self.assertEqual(self.git.writes, [])
+        github_calls = Mock()
+        self.git.hook = github_calls
         for status in ("queued", "admitted"):
             self.vela.status = status
             self.assertTrue(self.worker().step())
-            self.assertEqual(self.row("worker_progress")["failures"], 0)
-            self.assertFalse(self.worker().step())
+            progress = self.row("worker_progress")
+            self.assertEqual(progress["failures"], 0)
+            self.assertEqual(progress["next_run"], self.now + VELA_POLL_SECONDS)
             self.now += POLL_SECONDS
-        self.assertEqual(self.git.writes, [])
+            self.assertFalse(self.worker().step())
+            self.now += VELA_POLL_SECONDS - POLL_SECONDS
+        github_calls.assert_not_called()
         self.vela.status = "completed"
         self.assertTrue(self.worker().step())
         self.assertEqual(len(self.git.prs), 1)
@@ -102,6 +115,79 @@ class WorkerTest(unittest.TestCase):
         self.assertTrue(self.worker().step())
         self.assertFalse(self.worker().step())
         self.assert_finished_once()
+
+    def test_expired_credential_exits_without_charging_pr_attempt(self):
+        worker = self.worker()
+        worker.step()
+        self.vela.status = "queued"
+        worker.step()
+        scheduled = dict(self.row("worker_progress"))
+        self.now += VELA_POLL_SECONDS
+        self.vela.status = "completed"
+        self.git.reject_pr = self.reject_github(401)
+        with self.assertRaisesRegex(GitHubCredentialError, "fresh token"):
+            worker.run()
+        self.assertEqual(dict(self.row("worker_progress")), scheduled)
+        self.assertEqual(self.row("ticket")["pr_attempted"], 0)
+        self.assertEqual(self.git.prs, {})
+        self.finish()
+        self.assert_finished_once(pr_attempts=2)
+
+    def test_rate_limit_pauses_worker_and_preserves_reply_intent(self):
+        worker = self.worker()
+        worker.step()
+        worker.step()
+
+        def stop_reply(method, path):
+            if method == "POST" and path.endswith("/issues/7/comments"):
+                rejected(method, path)
+
+        self.git.hook = stop_reply
+        cases = (
+            (403, {}, b'{"message":"You have exceeded a secondary rate limit."}', RATE_LIMIT_SECONDS),
+            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(self.now + RATE_LIMIT_SECONDS + 500)},
+             b"", 500),
+            (429, {"Retry-After": "600"}, b"", 600),
+        )
+        for status, headers, raw, delay in cases:
+            with self.subTest(status=status, headers=headers):
+                rejected = self.reject_github(status, headers=headers, raw=raw)
+                with self.assertLogs("worker", "WARNING"):
+                    self.assertFalse(worker.step())
+                self.assertIsNone(self.row("worker_progress"))
+                self.assertEqual(self.row("outbox")["attempted"], 0)
+                self.assertEqual(self.git.comments, [])
+                if status == 429:
+                    queued = payload()
+                    queued["comment"]["id"] += 1
+                    signature, payload_raw = envelope(queued)
+                    with database(self.db_path) as db:
+                        ingest(db, self.policy, SECRET, "issue_comment", str(uuid4()), signature, payload_raw)
+                github_calls = Mock()
+                self.git.hook = github_calls
+                vela_calls = list(self.vela.calls)
+                self.now += delay - 1
+                self.assertFalse(worker.step())
+                github_calls.assert_not_called()
+                self.assertEqual(self.vela.calls, vela_calls)
+                self.now += 1
+                self.git.hook = stop_reply
+        self.git.hook = lambda method, path: None
+        while worker.step():
+            pass
+        self.assertEqual(len(self.git.prs), 2)
+        self.assertEqual(len(self.git.comments), 2)
+        self.assertIsNone(self.row("worker_progress"))
+
+    def test_permission_denial_remains_a_ticket_failure(self):
+        worker = self.worker()
+        worker.step()
+        worker.step()
+        rejected = self.reject_github(403, raw=b'{"message":"Resource not accessible by integration"}')
+        self.git.hook = rejected
+        with self.assertLogs("worker", "WARNING"):
+            self.assertTrue(worker.step())
+        self.assertEqual(self.row("worker_progress")["failures"], 1)
 
     def test_restart_after_lost_dispatch_branch_pr_and_reply_responses(self):
         self.vela.lose_submit = True

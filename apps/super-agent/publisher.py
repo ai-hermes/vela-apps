@@ -92,13 +92,16 @@ def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False
     """Called under the database's process lock, with a publisher-only credential."""
     ticket, mandate = load_ticket(db, ticket_id)
     policy_check(policy, mandate, ticket_id)
+    commit = ticket["commit_sha"]
+    candidate = None
+    if not reconcile_only and not commit and not ticket["pr_attempted"] and not ticket["pr_number"]:
+        candidate = read_candidate(vela, ticket, mandate)
     github = github_factory(mandate)
     github.check_repository()
     marker = f"<!-- vela-ticket:{ticket_id} -->"
     repair = mandate["repair"]
     title = "Repair documentation link in " + repair["path"]
     pr = github.pr(ticket["pr_number"]) if ticket["pr_number"] else github.find_pr()
-    commit = ticket["commit_sha"]
     if pr is not None:
         verify_ticket_pr(github, ticket, pr, marker)
         if not reconcile_only and pr["state"] == "open" and pr.get("title") != title:
@@ -129,7 +132,8 @@ def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False
     if commit and plan is None:
         raise Rejected("ticket commit has no inspected plan")
     stale = plan is not None and github.ref(mandate["base"]) != plan["base"]
-    candidate = read_candidate(vela, ticket, mandate)
+    if candidate is None:
+        candidate = read_candidate(vela, ticket, mandate)
     if not commit or stale:
         replacement, text = prepare_plan(github, candidate)
         if plan is not None and not stale and replacement != plan:
