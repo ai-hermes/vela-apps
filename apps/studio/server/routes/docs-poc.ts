@@ -2,7 +2,9 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { boundedBytes, digest, DOCS_EXPORT_LIMIT, DOCS_SOURCE_LIMIT, readDocsSnapshot, validateDocsSource } from '../docs-archive.ts';
-import { DOCS_MEDIA_TYPE } from '../../shared/docs-poc.ts';
+import { editorFetch, EDITOR_ID, type DocsPoc } from '../docs-editor-host.ts';
+import { convertMarkdown, docsCheckout } from '../docs-converter.ts';
+import { isDocsEditable, isDocsMarkdown } from '../../shared/docs-poc.ts';
 import { HttpError, idParam, pick, readJson, requireString, sendJson } from '../http.ts';
 import { oidcSessionHash } from '../oidc.ts';
 import { ownsAggregate } from '../ownership.ts';
@@ -10,28 +12,40 @@ import type { RouteContext } from '../route-context.ts';
 import { velaKeyJson } from '../vela.ts';
 import { ownedProducedArtifact, producedDownloadPath } from './artifacts.ts';
 
-export interface DocsPoc {
-  studioOrigin: string;
-  editorOrigin: string;
-  secret: string;
-}
+export type { DocsPoc } from '../docs-editor-host.ts';
 
 const PRIVATE = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'Cross-Origin-Resource-Policy': 'same-origin' };
-const EDITOR_ID = /^art_[0-9a-z]{10,40}$/;
 const SHA = /^[0-9a-f]{64}$/;
 
 export function docsPocConfig(env: NodeJS.ProcessEnv): DocsPoc | undefined {
-  if (env.STUDIO_DOCS_POC !== 'true') return undefined;
+  if ((env.STUDIO_DOCS_EDITOR ?? env.STUDIO_DOCS_POC) !== 'true') return undefined;
   const studioOrigin = env.STUDIO_PUBLIC_URL ?? '';
   const editorOrigin = env.STUDIO_DOCS_EDITOR_ORIGIN ?? '';
   const secret = env.STUDIO_DOCS_SECRET ?? '';
-  if (!env.STUDIO_OIDC_ISSUER || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(studioOrigin) ||
-      !/^http:\/\/localhost:[1-9]\d{0,4}$/.test(editorOrigin) || !SHA.test(secret) ||
-      (env.HOST && env.HOST !== '127.0.0.1') || new URL(studioOrigin).port !== (env.PORT ?? '8787') ||
-      new URL(studioOrigin).port === new URL(editorOrigin).port) {
-    throw new Error('Docs PoC requires OIDC, distinct loopback origins, the BFF on STUDIO_PUBLIC_URL, and STUDIO_DOCS_SECRET (32-byte hex)');
+  if (!env.STUDIO_OIDC_ISSUER || !SHA.test(secret)) {
+    throw new Error('Docs editor requires OIDC and STUDIO_DOCS_SECRET (32-byte hex)');
   }
-  return { studioOrigin, editorOrigin, secret };
+  const studio = URL.parse(studioOrigin);
+  const editor = URL.parse(editorOrigin);
+  const loopback = studio?.protocol === 'http:' && editor?.protocol === 'http:' &&
+    studio.hostname === '127.0.0.1' && editor.hostname === 'localhost' &&
+    (!env.HOST || env.HOST === '127.0.0.1') && studio.port === (env.PORT ?? '8787') &&
+    editor.port !== '' && studio.port !== editor.port;
+  const https = studio?.protocol === 'https:' && editor?.protocol === 'https:' &&
+    studio.hostname !== editor.hostname && !studio.hostname.endsWith(`.${editor.hostname}`) &&
+    !editor.hostname.endsWith(`.${studio.hostname}`);
+  if (studio?.origin !== studioOrigin || editor?.origin !== editorOrigin || (!loopback && !https)) {
+    throw new Error('Docs editor requires distinct HTTPS origins or distinct loopback origins with Studio on STUDIO_PUBLIC_URL');
+  }
+  const editorServiceOrigin = env.STUDIO_DOCS_EDITOR_SERVICE_ORIGIN;
+  if (editorServiceOrigin !== undefined) {
+    const service = URL.parse(editorServiceOrigin);
+    if (!https || service?.protocol !== 'http:' || service.origin !== editorServiceOrigin) {
+      throw new Error('STUDIO_DOCS_EDITOR_SERVICE_ORIGIN requires public HTTPS and an internal HTTP origin');
+    }
+  }
+  const checkout = docsCheckout(env.OPEN_ARTIFACTS_CHECKOUT);
+  return { studioOrigin, editorOrigin, editorServiceOrigin, secret, checkout };
 }
 
 interface Copy {
@@ -41,6 +55,7 @@ interface Copy {
   agent_id: string;
   aggregate_id: string;
   editor_id: string;
+  import_token: string | null;
 }
 
 interface Receipt {
@@ -73,7 +88,7 @@ async function source(ctx: RouteContext, tenantId: string, requestId: string, ar
   const { request, artifact } = await ownedProducedArtifact(ctx, requestId, artifactId);
   if (request.tenantId !== tenantId) throw new HttpError(404, 'not found');
   if (artifact.state !== 'uploaded') throw new HttpError(410, 'Source artifact unavailable or expired');
-  if (artifact.mediaType !== DOCS_MEDIA_TYPE) throw new HttpError(415, 'This artifact is outside the Docs PoC format');
+  if (!isDocsEditable(artifact.mediaType)) throw new HttpError(415, 'Docs requires Markdown or a native Docs ZIP');
   const current = await velaKeyJson<{ artifact?: typeof artifact }>(ctx.vela, {
     path: `/v1/artifacts/${encodeURIComponent(artifactId)}`,
   });
@@ -84,12 +99,12 @@ async function source(ctx: RouteContext, tenantId: string, requestId: string, ar
       (metadata.expiresAt && !(Date.parse(metadata.expiresAt) > ctx.now().valueOf()))) {
     throw new HttpError(410, 'Source artifact unavailable or expired');
   }
-  if (metadata.mediaType !== DOCS_MEDIA_TYPE) {
-    throw new HttpError(415, 'This artifact is outside the Docs PoC format');
+  if (metadata.mediaType !== artifact.mediaType) {
+    throw new HttpError(415, 'Docs requires Markdown or a native Docs ZIP');
   }
   if (request.id !== requestId || !request.agentId || !artifact.digest || artifact.digest !== metadata.digest ||
       !/^sha256:[0-9a-f]{64}$/.test(artifact.digest)) throw new HttpError(502, 'Invalid source metadata');
-  return { agent_id: request.agentId, aggregate_id: request.aggregateId, source_digest: artifact.digest };
+  return { agent_id: request.agentId, aggregate_id: request.aggregateId, source_digest: artifact.digest, markdown: isDocsMarkdown(artifact.mediaType) };
 }
 
 function assertSource(copy: Copy, current: Awaited<ReturnType<typeof source>>): void {
@@ -98,21 +113,7 @@ function assertSource(copy: Copy, current: Awaited<ReturnType<typeof source>>): 
   }
 }
 
-async function editorFetch(config: DocsPoc, path: string, bytes?: Buffer): Promise<Response> {
-  const response = await fetch(`${config.editorOrigin}${path}`, {
-    method: bytes ? 'POST' : 'GET',
-    headers: { 'x-vela-docs-service': config.secret, ...(bytes ? { 'Content-Type': 'application/zip', Origin: config.editorOrigin } : {}) },
-    body: bytes ? new Uint8Array(bytes) : undefined,
-    redirect: 'error', signal: AbortSignal.timeout(7000),
-  }).catch(() => { throw new HttpError(502, 'Open Artifacts is unavailable'); });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new HttpError(502, 'Open Artifacts could not read or import this document');
-  }
-  return response;
-}
-
-async function importDocs(ctx: RouteContext, config: DocsPoc, artifactId: string, expectedDigest: string) {
+async function importDocs(ctx: RouteContext, config: DocsPoc, artifactId: string, current: Awaited<ReturnType<typeof source>>, token: string) {
   const path = await producedDownloadPath(ctx, artifactId);
   const response = await ctx.vela.fetchImpl(`${ctx.vela.base}${path}`, { redirect: 'error', signal: AbortSignal.timeout(7000) })
     .catch(() => { throw new HttpError(502, 'Source download unavailable'); });
@@ -120,10 +121,20 @@ async function importDocs(ctx: RouteContext, config: DocsPoc, artifactId: string
     await response.body?.cancel();
     throw new HttpError(response.status === 410 ? 410 : 502, 'Source download unavailable');
   }
-  const bytes = await boundedBytes(response, DOCS_SOURCE_LIMIT);
-  if (`sha256:${digest(bytes)}` !== expectedDigest) throw new HttpError(502, 'Source digest verification failed');
-  await validateDocsSource(bytes);
-  const imported = await editorFetch(config, '/api/open-artifacts.artifacts.import', bytes);
+  const bytes = await boundedBytes(response, DOCS_SOURCE_LIMIT, current.markdown ? 'Markdown 超过 128 KiB，无法准备编辑器。原文件仍可下载。' : undefined);
+  if (`sha256:${digest(bytes)}` !== current.source_digest) throw new HttpError(502, 'Source digest verification failed');
+  let archive = bytes;
+  if (current.markdown) {
+    if (config.convert) archive = await config.convert(bytes);
+    else if (config.checkout) archive = await convertMarkdown(bytes, config.checkout);
+    else throw new HttpError(503, 'Markdown 转换器不可用。原文件仍可下载。');
+  } else {
+    await validateDocsSource(bytes);
+  }
+  const started = await ctx.db.one(`UPDATE docs_import_claims SET import_started=true
+    WHERE token=$1 AND active AND expires_at>now() RETURNING token`, [token]);
+  if (!started) throw new HttpError(409, 'The Docs import claim expired. Open the document again.');
+  const imported = await editorFetch(config, '/api/open-artifacts.artifacts.import', { bytes: archive, importToken: token });
   const payload = (await boundedBytes(imported, 32 * 1024)).toString('utf8');
   let result: { id?: string; type?: string } | null;
   try { result = JSON.parse(payload); }
@@ -138,49 +149,51 @@ async function openCopy(ctx: RouteContext, config: DocsPoc, requestId: string, a
   const tenantId = ctx.tenant!.tenantId;
   const current = await source(ctx, tenantId, requestId, artifactId);
   const keys = copyKey(ctx, requestId, artifactId);
-  const claim = [...keys, randomBytes(32).toString('hex')];
-  const removeClaim = `DELETE FROM docs_import_claims WHERE ${COPY_SCOPE} AND token=$5 RETURNING token`;
+  const token = randomBytes(32).toString('hex');
   const deadline = performance.now() + 30_000;
   do {
     const existing = await ctx.db.one<Copy>(SELECT_COPY, keys);
     if (existing) { assertSource(existing, current); return existing; }
     // The durable claim coordinates Studio instances without holding a connection during import.
-    const acquired = await ctx.db.one(`INSERT INTO docs_import_claims
-      (tenant_id, owner_subject, source_request, source_artifact, token, expires_at)
-      VALUES ($1,$2,$3,$4,$5,now()+interval '90 seconds')
-      ON CONFLICT (tenant_id, owner_subject, source_request, source_artifact) DO UPDATE
-      SET token=EXCLUDED.token, expires_at=EXCLUDED.expires_at
-      WHERE docs_import_claims.expires_at<=now() RETURNING token`, claim);
+    const acquired = await ctx.db.transaction(async (client) => {
+      await client.query(`UPDATE docs_import_claims SET active=false
+        WHERE ${COPY_SCOPE} AND active AND expires_at<=now()`, keys);
+      return (await client.query(`INSERT INTO docs_import_claims
+        (tenant_id, owner_subject, source_request, source_artifact, token, expires_at)
+        VALUES ($1,$2,$3,$4,$5,now()+interval '90 seconds')
+        ON CONFLICT (tenant_id, owner_subject, source_request, source_artifact) WHERE active
+        DO NOTHING RETURNING token`, [...keys, token])).rowCount;
+    });
     if (!acquired) {
       await delay(150);
       continue;
     }
-    let committed = false;
     try {
       const winner = await ctx.db.one<Copy>(SELECT_COPY, keys);
       if (winner) { assertSource(winner, current); return winner; }
-      const editor_id = await importDocs(ctx, config, artifactId, current.source_digest);
-      const copy = { ...current, source_request: requestId, source_artifact: artifactId, editor_id };
+      const editor_id = await importDocs(ctx, config, artifactId, current, token);
+      const copy = { ...current, source_request: requestId, source_artifact: artifactId, editor_id, import_token: token };
       assertSource(copy, await source(ctx, tenantId, requestId, artifactId));
       await ctx.db.transaction(async (client) => {
-        if (!(await client.query(removeClaim, claim)).rowCount) {
+        if (!(await client.query(`DELETE FROM docs_import_claims
+          WHERE token=$1 AND active AND expires_at>now() RETURNING token`, [token])).rowCount) {
           throw new HttpError(409, 'The Docs import claim changed. Open the document again.');
         }
         await client.query(`INSERT INTO docs_copies
-          (tenant_id, owner_subject, source_request, source_artifact, source_digest, agent_id, aggregate_id, editor_id)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [...keys, copy.source_digest, copy.agent_id, copy.aggregate_id, editor_id]);
+          (tenant_id, owner_subject, source_request, source_artifact, source_digest, agent_id, aggregate_id, editor_id, import_token)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [...keys, copy.source_digest, copy.agent_id, copy.aggregate_id, editor_id, token]);
       });
-      committed = true;
       return copy;
     } finally {
-      if (!committed) await ctx.db.query(removeClaim, claim);
+      await ctx.db.query('DELETE FROM docs_import_claims WHERE token=$1 AND NOT import_started', [token]);
+      await ctx.db.query('UPDATE docs_import_claims SET active=false WHERE token=$1 AND active', [token]);
     }
   } while (performance.now() < deadline);
   throw new HttpError(409, 'A Docs import is still in progress. Open the document again.');
 }
 
 async function snapshot(config: DocsPoc, copy: Copy) {
-  const response = await editorFetch(config, `/api/open-artifacts.artifact.archive?id=${copy.editor_id}`);
+  const response = await editorFetch(config, `/api/open-artifacts.artifact.archive?id=${copy.editor_id}`, { importToken: copy.import_token });
   return readDocsSnapshot(await boundedBytes(response, DOCS_EXPORT_LIMIT));
 }
 
@@ -206,7 +219,7 @@ async function sendFeedback(ctx: RouteContext, config: DocsPoc, req: IncomingMes
         savedVersion: version, comment, document: saved.document,
       });
     // Leave headroom for JSON escaping and the control-plane 70 KiB request body limit.
-    if (Buffer.byteLength(JSON.stringify({ prompt })) > 64 * 1024) throw new HttpError(413, 'Saved document is too large to send in the PoC');
+    if (Buffer.byteLength(JSON.stringify({ prompt })) > 64 * 1024) throw new HttpError(413, 'Saved document is too large to send to Vela');
     const requestKey = `studio-docs-${digest(JSON.stringify(ids))}`;
     await ctx.db.query(`INSERT INTO docs_feedback (editor_id,thread_id,message_id,author_subject,version,request_key,prompt)
       VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (editor_id,thread_id,message_id) DO NOTHING`,
@@ -233,7 +246,7 @@ async function sendFeedback(ctx: RouteContext, config: DocsPoc, req: IncomingMes
 
 export async function docsRoutes(ctx: RouteContext, config: DocsPoc | undefined, req: IncomingMessage, res: ServerResponse, rest: string[]) {
   res.setHeaders(new Headers(PRIVATE));
-  if (!config || !ctx.ownerSubject || !ctx.tenant || !ctx.vela.key) throw new HttpError(404, 'Docs PoC unavailable');
+  if (!config || !ctx.ownerSubject || !ctx.tenant || !ctx.vela.key) throw new HttpError(404, 'Docs editor unavailable');
   const [rawRequest, rawArtifact, action] = rest;
   if (rest.length !== 3 || !['launch', 'snapshot', 'receipts', 'send'].includes(action!)) throw new HttpError(404, 'not found');
   if (req.method !== (action === 'snapshot' || action === 'receipts' ? 'GET' : 'POST')) throw new HttpError(405, 'method not allowed');
@@ -244,7 +257,7 @@ export async function docsRoutes(ctx: RouteContext, config: DocsPoc | undefined,
   if (action === 'launch') {
     const copy = await openCopy(ctx, config, requestId, artifactId);
     const code = randomBytes(32).toString('hex');
-    await ctx.db.query('DELETE FROM docs_grants WHERE expires_at < now()');
+    await ctx.db.query("DELETE FROM docs_grants WHERE expires_at < now() AND binding IS NULL");
     await ctx.db.query(`INSERT INTO docs_grants(token_hash,editor_id,session_hash,expires_at)
       VALUES ($1,$2,$3,now()+interval '2 minutes')`, [digest(code), copy.editor_id, oidcSessionHash(req)]);
     sendJson(res, 200, { action: `${config.editorOrigin}/plugins/vela-studio/launch`, code });
@@ -267,8 +280,13 @@ export async function docsRoutes(ctx: RouteContext, config: DocsPoc | undefined,
 export async function docsEditorAccess(ctx: RouteContext, config: DocsPoc | undefined, req: IncomingMessage, res: ServerResponse) {
   res.setHeaders(new Headers(PRIVATE));
   const auth = req.headers['x-vela-docs-service'];
-  if (!config || !ctx.vela.key || req.method !== 'POST' || req.headers.host !== new URL(config.studioOrigin).host ||
-      typeof auth !== 'string' || !SHA.test(auth) || !timingSafeEqual(Buffer.from(auth), Buffer.from(config.secret))) {
+  if (!config || !ctx.vela.key || req.method !== 'POST' || typeof auth !== 'string' ||
+      !SHA.test(auth) || !timingSafeEqual(Buffer.from(auth), Buffer.from(config.secret))) {
+    throw new HttpError(404, 'not found');
+  }
+  const studio = new URL(config.studioOrigin);
+  if (req.headers.host !== studio.host &&
+      !(studio.protocol === 'https:' && req.headers['x-forwarded-host'] === studio.host)) {
     throw new HttpError(404, 'not found');
   }
   const { action, hash, hashes, editorId } = pick(await readJson(req), ['action', 'hash', 'hashes', 'editorId']);
@@ -279,31 +297,40 @@ export async function docsEditorAccess(ctx: RouteContext, config: DocsPoc | unde
   if (action === 'identify') {
     if (!Array.isArray(hashes) || !hashes.length || hashes.length > 128 ||
         hashes.some((value) => typeof value !== 'string' || !SHA.test(value))) throw new HttpError(400, 'invalid grants');
-    const rows = await ctx.db.query<{ editor_id: string; token_hash: string; session_hash: string }>(
-      `SELECT c.editor_id, g.token_hash, g.session_hash ${grants}
+    const rows = await ctx.db.query<{ editor_id: string; token_hash: string; session_hash: string; binding: string | null }>(
+      `SELECT c.editor_id, g.token_hash, g.session_hash, g.binding ${grants}
        AND g.redeemed AND g.token_hash=ANY($1::text[]) ORDER BY s.created_at DESC, s.token_hash`, [hashes]);
     const session = rows[0]?.session_hash;
     if (!session) throw new HttpError(404, 'not found');
     const sessionGrants = rows.filter((row) => row.session_hash === session);
     // The pinned host persists groups at sign-in, so a changed grant set needs a new principal.
-    const grantSet = sessionGrants.map((row) => row.token_hash).sort();
+    const grantSet = sessionGrants.map((row) => (row.binding ?? row.token_hash)).sort();
     sendJson(res, 200, {
       subject: createHmac('sha256', config.secret).update(JSON.stringify(['docs-editor', session, grantSet])).digest('hex'),
-      grants: sessionGrants.map((row) => ({ editorId: row.editor_id, hash: row.token_hash })),
+      grants: sessionGrants.map((row) => ({ editorId: row.editor_id, hash: row.token_hash, binding: row.binding ?? row.token_hash })),
     });
     return;
   }
   if (typeof hash !== 'string' || !SHA.test(hash) || typeof action !== 'string' || !['redeem', 'identity', 'role'].includes(action) ||
       (action === 'role' && (typeof editorId !== 'string' || !EDITOR_ID.test(editorId)))) throw new HttpError(400, 'invalid grant');
-  const copy = await ctx.db.one<Copy & { owner_subject: string; tenant_id: string; expires_at: Date }>(
-    `SELECT c.*, LEAST(g.expires_at, s.expires_at) AS expires_at ${grants}
-     AND g.token_hash=$1 AND g.redeemed=$2`, [hash, action !== 'redeem']);
+  const copy = await ctx.db.one<Copy & { owner_subject: string; tenant_id: string; expires_at: Date; session_hash: string; binding: string | null }>(
+    `SELECT c.*, g.session_hash, g.binding, LEAST(g.expires_at, s.expires_at) AS expires_at ${grants}
+     AND (g.token_hash=$1 OR ($3 AND g.binding=$1)) AND g.redeemed=$2`, [hash, action !== 'redeem', action === 'role']);
   if (!copy || (editorId !== undefined && copy.editor_id !== editorId)) throw new HttpError(404, 'not found');
   if (action !== 'identity') assertSource(copy, await source({ ...ctx, ownerSubject: copy.owner_subject }, copy.tenant_id, copy.source_request, copy.source_artifact));
   if (action === 'redeem') {
     const token = randomBytes(32).toString('hex');
-    const redeemed = await ctx.db.one(`UPDATE docs_grants SET token_hash=$2, redeemed=true, expires_at=now()+interval '20 minutes'
-      WHERE token_hash=$1 AND NOT redeemed AND expires_at>now() RETURNING token_hash`, [hash, digest(token)]);
+    const binding = createHmac('sha256', config.secret).update(JSON.stringify(['docs-binding', copy.session_hash, copy.editor_id])).digest('hex');
+    const redeemed = await ctx.db.transaction(async (client) => {
+      const code = await client.query(`DELETE FROM docs_grants WHERE token_hash=$1 AND NOT redeemed AND expires_at>now()
+        RETURNING token_hash`, [hash]);
+      if (!code.rowCount) return false;
+      await client.query(`INSERT INTO docs_grants (token_hash, editor_id, session_hash, expires_at, redeemed, binding)
+        VALUES ($1,$2,$3,now()+interval '20 minutes',true,$4)
+        ON CONFLICT (binding) WHERE binding IS NOT NULL DO UPDATE
+        SET token_hash=EXCLUDED.token_hash, expires_at=EXCLUDED.expires_at`, [digest(token), copy.editor_id, copy.session_hash, binding]);
+      return true;
+    });
     if (!redeemed) throw new HttpError(404, 'not found');
     sendJson(res, 200, { editorId: copy.editor_id, token });
     return;
@@ -311,6 +338,7 @@ export async function docsEditorAccess(ctx: RouteContext, config: DocsPoc | unde
   sendJson(res, 200, {
     editorId: copy.editor_id,
     expiresAt: copy.expires_at,
+    binding: copy.binding ?? hash,
     reviewPath: `/docs-poc/${encodeURIComponent(copy.source_request)}/${encodeURIComponent(copy.source_artifact)}`,
   });
 }

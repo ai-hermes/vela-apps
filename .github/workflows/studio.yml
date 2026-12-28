@@ -58,6 +58,22 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run typecheck
       - run: pnpm run build
+      - name: Cache Open Artifacts npm downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: open-artifacts-npm-${{ runner.os }}-${{ runner.arch }}-09681343eb3d8c4e5b17ce5836486336690f7bd6
+      - name: Install pinned Open Artifacts Markdown converter
+        working-directory: ${{ runner.temp }}
+        run: |
+          checkout="$RUNNER_TEMP/open-artifacts"
+          pin=09681343eb3d8c4e5b17ce5836486336690f7bd6
+          git init "$checkout"
+          git -C "$checkout" fetch --depth=1 https://github.com/openartifactsai/open-artifacts.git "$pin"
+          git -C "$checkout" checkout --detach FETCH_HEAD
+          test "$(git -C "$checkout" rev-parse HEAD)" = "$pin"
+          npm ci --prefix "$checkout"
+          printf 'OPEN_ARTIFACTS_CHECKOUT=%s\n' "$checkout" >> "$GITHUB_ENV"
       - run: pnpm test
 
   image:

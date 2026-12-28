@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { ApiError, apiFetch } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { useAuthStore } from '@/stores/auth';
@@ -15,14 +15,16 @@ interface Launch { action: string; code: string }
 
 export function DocsPocPage() {
   const { requestId = '', artifactId = '' } = useParams();
-  return <DocsReview key={`${requestId}/${artifactId}`} path={`/studio/docs-poc/${encodeURIComponent(requestId)}/${encodeURIComponent(artifactId)}`} />;
+  const [params] = useSearchParams();
+  return <DocsReview renew={params.get('renew') === '1'} sourceUrl={`/api/studio/artifacts/produced/${encodeURIComponent(requestId)}/${encodeURIComponent(artifactId)}/download`} key={`${requestId}/${artifactId}`} path={`/studio/docs-poc/${encodeURIComponent(requestId)}/${encodeURIComponent(artifactId)}`} />;
 }
 
-function DocsReview({ path }: { path: string }) {
+function DocsReview({ path, sourceUrl, renew }: { path: string; sourceUrl: string; renew: boolean }) {
   const signedIn = useAuthStore((state) => state.oidc && !!state.tenantSession);
   const [launch, setLaunch] = useState<Launch | null>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
+  const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -68,19 +70,25 @@ function DocsReview({ path }: { path: string }) {
   return (
     <main className="mx-auto w-full max-w-3xl space-y-5 px-6 py-8">
       <h1 className="text-xl font-semibold">编辑文档</h1>
-      <p className="text-sm text-muted-foreground">在编辑器中修改文档并添加选区评论。等待保存后，在此刷新并选择要发送给当前会话的评论。编辑授权有效 20 分钟，可在此重新打开编辑器续期。</p>
+      <p className="text-sm text-muted-foreground">在编辑器中修改文档并添加选区评论。等待保存后，在此刷新并选择要发送给当前会话的评论。编辑授权最长 20 分钟。编辑器会在到期前提示确认保存并续期。</p>
+      {renew && <label className="flex items-center gap-2 text-sm">
+        <input type="checkbox" checked={saved} onChange={(event) => setSaved(event.target.checked)} />
+        我已确认更改已保存，或已另行保存尚未同步的内容。
+      </label>}
       <div className="flex flex-wrap items-center gap-2">
         {signedIn && launch ? (
-          <form action={launch.action} method="post" target="_blank" rel="noopener" onSubmit={() => setTimeout(() => setLaunch(null), 0)}>
+          <form action={launch.action} method="post" target={renew ? '_self' : '_blank'} rel="noopener" onSubmit={() => setTimeout(() => setLaunch(null), 0)}>
             <input type="hidden" name="code" value={launch.code} />
-            <Button type="submit">在新标签页打开编辑器</Button>
+            {renew && <input type="hidden" name="mode" value="renew" />}
+            <Button disabled={renew && !saved} type="submit">{renew ? '确认续期' : '在新标签页打开编辑器'}</Button>
           </form>
         ) : (
-          <Button disabled={!signedIn || busy} onClick={() => void run(async () => {
-            setLaunch(await apiFetch<Launch>(`${path}/launch`, { method: 'POST', auth: 'tenant' }));
-          })}>准备编辑器</Button>
+          <Button disabled={!signedIn || busy || (renew && !saved)} onClick={() => void run(async () => {
+            setLaunch(await apiFetch<Launch>(`${path}/launch`, { method: 'POST', auth: 'tenant', timeoutMs: 45_000 }));
+          })}>{renew ? '准备续期' : '准备编辑器'}</Button>
         )}
         <Button variant="outline" disabled={!signedIn || busy} onClick={() => void run(refresh)}>刷新已保存的评论</Button>
+        {signedIn && <Button asChild variant="link"><a href={sourceUrl} download>下载原文件</a></Button>}
         {snapshot && <Button asChild variant="link"><a href={`/session/${encodeURIComponent(snapshot.aggregateId)}`}>返回会话</a></Button>}
       </div>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

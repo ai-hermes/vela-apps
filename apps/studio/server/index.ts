@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { openDb } from './db.ts';
 import { createApp } from './app.ts';
 import { createOidc } from './oidc.ts';
+import { startDocsReconciliation } from './docs-editor-host.ts';
 import { startScheduler } from './scheduler.ts';
 import { docsPocConfig } from './routes/docs-poc.ts';
 import { applyConfigBundle } from './config.ts';
@@ -93,9 +94,12 @@ const scheduler = config.scheduler
   ? startScheduler(db, { base: config.velaBase.replace(/\/+$/, ''), key: config.velaKey, fetchImpl: fetch })
   : null;
 
+const stopDocs = docsPoc && oidc ? startDocsReconciliation(db, docsPoc) : undefined;
+
 const shutdown = async () => {
   scheduler?.stop();
   server.close();
+  await stopDocs?.();
   await db.close();
   process.exit(0);
 };
