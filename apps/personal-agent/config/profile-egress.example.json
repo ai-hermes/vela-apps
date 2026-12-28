@@ -1,0 +1,15 @@
+{
+  "https": {
+    "hostnames": ["personal-memory.example.com"],
+    "ports": { "numbers": [443] },
+    "effects": {
+      "replaceHeaders": [
+        {
+          "header": "Authorization",
+          "prefix": "Bearer ",
+          "actorJwt": { "audiences": ["vela-personal-memory"], "expirationSeconds": 300 }
+        }
+      ]
+    }
+  }
+}
