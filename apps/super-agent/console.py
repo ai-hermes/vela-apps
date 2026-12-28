@@ -17,6 +17,8 @@ from services import GitHub, JsonAPI, Vela
 
 
 TICKET_PATH = re.compile(r"/tickets/(s0-[0-9a-f]{32})")
+TICKET_LIST_PATH = re.compile(r"/(?:\?before=([0-9]{1,19}))?")
+TICKET_PAGE_SIZE = 50
 ACTIONS = ("dispatch", "check-answer", "publish", "reconcile")
 GITHUB_ACTIONS = ("publish", "reconcile", "reset")
 RESET_WARNING = (
@@ -172,12 +174,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
 
     def do_GET(self):
-        path = TICKET_PATH.fullmatch(self.path)
+        listing = TICKET_LIST_PATH.fullmatch(self.path)
+        detail = TICKET_PATH.fullmatch(self.path)
         try:
-            if self.path == "/":
-                self.ticket_list()
-            elif path:
-                self.ticket_detail(path[1])
+            if listing:
+                before = int(listing[1]) if listing[1] else None
+                if before is not None and not 0 < before <= 2**63 - 1:
+                    self.page(400, "Invalid ticket page")
+                    return
+                self.ticket_list(before)
+            elif detail:
+                self.ticket_detail(detail[1])
             else:
                 self.page(404, "Page not found")
         except Rejected as exc:
@@ -226,8 +233,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         self.page(303, "Action recorded", headers={"Location": self.path})
 
-    def summary(self, ticket, mandate):
-        status, vela_error = self.server.request_status(ticket, mandate)
+    def summary(self, ticket, mandate, status, vela_error=None):
         repo, number = mandate["repository"], mandate["issue_number"]
         issue = f"https://github.com/{quote(self.server.redact(repo))}/issues/{quote(self.server.redact(str(number)), safe='')}"
         repair = mandate["repair"]
@@ -241,22 +247,38 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             "Last error": self.text(ticket["last_error"] or vela_error),
         }
 
-    def ticket_list(self):
+    def ticket_list(self, before):
+        where = "WHERE ticket.rowid < ?" if before is not None else ""
+        limit = TICKET_PAGE_SIZE + 1
+        params = (before, limit) if before is not None else (limit,)
         with database(self.server.db_path) as db:
-            tickets = db.execute("SELECT * FROM ticket LEFT JOIN console_result ON ticket.id=ticket_id "
-                                 "ORDER BY ticket.rowid DESC").fetchall()
+            tickets = db.execute(f"""
+                SELECT ticket.rowid AS list_rowid, ticket.*, console_result.last_error
+                FROM ticket LEFT JOIN console_result ON ticket.id=ticket_id
+                {where} ORDER BY ticket.rowid DESC LIMIT ?
+            """, params).fetchall()
         if not tickets:
-            self.page(200, "Tickets", "<p>No tickets have been recorded.</p>")
+            body = ('<p>No older tickets. <a href="/">Newest tickets</a></p>' if before is not None
+                    else "<p>No tickets have been recorded.</p>")
+            self.page(200, "Tickets", body)
             return
         rows = []
-        for ticket in tickets:
-            summary = self.summary(ticket, json_load(ticket["mandate"]))
+        for ticket in tickets[:TICKET_PAGE_SIZE]:
+            status = "Assigned" if ticket["assignment_id"] else "Not dispatched"
+            summary = self.summary(ticket, json_load(ticket["mandate"]), status)
             cells = "".join(f"<td>{value}</td>" for value in summary.values())
             link = f'/tickets/{quote(ticket["id"], safe="")}'
             rows.append(f'<tr><th scope="row"><a href="{link}">{self.text(ticket["id"])}</a></th>{cells}</tr>')
         headers = "".join(f'<th scope="col">{label}</th>' for label in ("Ticket", *summary))
+        links = []
+        if before is not None:
+            links.append('<a href="/">Newest tickets</a>')
+        if len(tickets) > TICKET_PAGE_SIZE:
+            next_before = tickets[TICKET_PAGE_SIZE - 1]["list_rowid"]
+            links.append(f'<a href="/?before={next_before}">Older tickets</a>')
+        pagination = f'<nav aria-label="Ticket pages">{" · ".join(links)}</nav>' if links else ""
         self.page(200, "Tickets", '<div class="scroll" tabindex="0" role="region" aria-label="Ticket list">'
-                  f'<table><thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>')
+                  f'<table><thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>{pagination}')
 
     def ticket_detail(self, ticket_id):
         with database(self.server.db_path) as db:
@@ -268,8 +290,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                                  (ticket["repo_id"], ticket["comment_id"])).fetchone()
             deliveries = db.execute("SELECT * FROM delivery WHERE json_extract(receipt, '$.ticket')=? ORDER BY rowid",
                                     (ticket_id,)).fetchall()
+        mandate = json_load(ticket["mandate"])
+        status, vela_error = self.server.request_status(ticket, mandate)
         summary = "".join(f"<dt>{key}</dt><dd>{value}</dd>"
-                          for key, value in self.summary(ticket, json_load(ticket["mandate"])).items())
+                          for key, value in self.summary(ticket, mandate, status, vela_error).items())
         self.page(200, self.text(ticket_id), f'''<section><h2>Ticket status</h2><dl>{summary}</dl></section>
 <section><h2>Operator actions</h2>{self.action_forms()}
 <h3>Latest console action</h3><pre>{self.text(ticket["last_result"])}</pre>

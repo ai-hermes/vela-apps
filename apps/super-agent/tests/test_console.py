@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -122,12 +123,13 @@ class ConsoleTests(unittest.TestCase):
             status, headers, listing = self.request(path="/")
             self.assertEqual(status, 200)
             self.assertEqual(headers["Cache-Control"], "no-store")
-            for value in (self.path, "example/docs-demo#7", "docs/guide.md", "completed", assignment,
-                          "base-sha", "commit-sha", "12 · open", "pr_attempted", "<td>yes</td>", "failed [redacted]"):
+            for value in (self.path, "example/docs-demo#7", "docs/guide.md", "Assigned", assignment,
+                          "base-sha", "commit-sha", "12 · open", "pr_attempted", "<td>yes</td>"):
                 self.assertIn(value, listing)
             status, _, detail = self.request()
             self.assertEqual(status, 200)
             for value in (self.delivery, self.redelivery, "Check-answer result", "&lt;img", "&lt;script&gt;",
+                          "completed", "failed [redacted]",
                           'value="publish" disabled', 'value="reconcile" disabled', 'value="reset" disabled',
                           "An empty lookup alone cannot rule out a request still in flight."):
                 self.assertIn(value, detail)
@@ -137,6 +139,50 @@ class ConsoleTests(unittest.TestCase):
                 self.assertEqual(self.post("publish")[0], 303)
                 publish.assert_not_called()
                 self.assertIn("Set S0_GITHUB_TOKEN", self.request()[2])
+
+    def test_list_uses_stored_state_when_vela_times_out(self):
+        assignment = str(uuid4())
+        with database(self.db_path) as db, db:
+            db.execute("UPDATE ticket SET assignment_id=? WHERE id=?", (assignment, self.ticket))
+            db.execute("INSERT INTO console_result (ticket_id, last_error) VALUES (?, ?)",
+                       (self.ticket, "dispatch: response unavailable"))
+        with patch("services.build_opener") as build_opener:
+            opener = build_opener.return_value
+            opener.open.side_effect = TimeoutError("Vela is unresponsive")
+
+            status, _, listing = self.request(path="/")
+            self.assertEqual(status, 200)
+            self.assertIn(f"Assigned<br><code>{assignment}</code>", listing)
+            self.assertIn("dispatch: response unavailable", listing)
+            build_opener.assert_not_called()
+
+            status, _, detail = self.request()
+            self.assertEqual(status, 200)
+            self.assertIn("Assigned · status unavailable", detail)
+            opener.open.assert_called_once()
+
+    def test_list_paginates_newest_first(self):
+        tickets = [self.ticket]
+        with database(self.db_path) as db:
+            for comment_id in range(100, 100 + console.TICKET_PAGE_SIZE):
+                body = payload()
+                body["comment"]["id"] = comment_id
+                signature, raw = envelope(body)
+                receipt = ingest(db, POLICY, SECRET, "issue_comment", str(uuid4()), signature, raw)
+                tickets.append(receipt["ticket"])
+        ticket_links = r'href="/tickets/(s0-[0-9a-f]{32})"'
+        status, _, listing = self.request(path="/")
+        self.assertEqual(status, 200)
+        self.assertIn("Not dispatched", listing)
+        self.assertEqual(re.findall(ticket_links, listing), tickets[:0:-1])
+        older = re.search(r'href="(/\?before=[0-9]+)">Older tickets</a>', listing)
+        self.assertIsNotNone(older)
+        status, _, listing = self.request(path=older[1])
+        self.assertEqual(status, 200)
+        self.assertEqual(re.findall(ticket_links, listing), tickets[:1])
+        self.assertIn('<a href="/">Newest tickets</a>', listing)
+        self.assertNotIn("Older tickets</a>", listing)
+        self.assertEqual(self.request(path="/?before=9223372036854775808")[0], 400)
 
     def test_actions_match_cli_and_save_check_outcome(self):
         dispatch = Mock(return_value="assignment")
