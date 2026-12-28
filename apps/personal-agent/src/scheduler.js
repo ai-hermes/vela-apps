@@ -3,6 +3,7 @@ import { Cron } from 'croner';
 import { z } from 'zod';
 import { HttpError, json, parse, readJson, uuidPattern } from './http.js';
 import { transaction } from './store.js';
+import { VelaError } from './vela.js';
 
 const scheduleInput = z.strictObject({
   cron: z.string().trim().max(120).refine((value) => value.split(/\s+/).length === 5),
@@ -12,6 +13,8 @@ const scheduleInput = z.strictObject({
 });
 const schedulePatch = scheduleInput.partial().refine((value) => Object.keys(value).length > 0);
 const fields = 'id, cron, timezone, prompt, enabled, next_run_at AS "nextRunAt"';
+const maxDispatchAttempts = 5;
+const initialBackoffSeconds = 15;
 
 function calendar(cron, timezone) {
   new Intl.DateTimeFormat('en', { timeZone: timezone });
@@ -135,37 +138,64 @@ export function createScheduler(pool, { tenantId, agentId, callbackUrl }, sessio
       WHERE tenant_id = $1 AND agent_id = $2 AND status = 'pending' AND available_at <= statement_timestamp()
       ORDER BY available_at, request_id LIMIT 1 FOR UPDATE SKIP LOCKED
     ), claimed AS (
-      UPDATE personal_agent.schedule_runs r SET attempt_id = $3, available_at = clock_timestamp() + interval '100 seconds'
+      UPDATE personal_agent.schedule_runs r SET attempt_id = $3, dispatch_attempts = dispatch_attempts + 1,
+        available_at = clock_timestamp() + interval '100 seconds'
       FROM due WHERE r.request_id = due.request_id RETURNING r.*
-    ) SELECT claimed.*, u.issuer, u.subject FROM claimed
+    ) SELECT claimed.*, a.retired_at, u.issuer, u.subject FROM claimed
       JOIN personal_agent.aggregates a USING (tenant_id, agent_id, aggregate_id)
       JOIN personal_agent.users u ON u.id = a.user_id`, [...scope, attempt]));
     if (!run) return false;
     const { aggregate_id: aggregateId, request_id: id, prompt, callback_url: url } = run;
     const requestId = `${aggregateId}:${id}`;
+    const exhausted = run.dispatch_attempts > maxDispatchAttempts;
     let velaId;
     let failure;
-    try {
-      const result = await sessions.submit(run, aggregateId, { requestId: id, prompt }, async (deadline) => {
-        await vela.assertDedicated(deadline);
-        return vela.submit({ aggregateId, requestId, prompt, callbackUrl: url }, deadline);
-      });
-      velaId = result.request.id;
-    } catch (error) {
-      if (error.status === 409 && error.message === 'session has been rotated') {
-        // A previous attempt may have been accepted before rotation despite losing its response.
+    let retry;
+    let rotated = Boolean(run.retired_at);
+    if (!exhausted && !rotated) {
+      try {
+        const result = await sessions.submit(run, aggregateId, { requestId: id, prompt }, async (deadline) => {
+          await vela.assertDedicated(deadline);
+          return vela.submit({ aggregateId, requestId, prompt, callbackUrl: url }, deadline);
+        });
+        velaId = result.request.id;
+      } catch (error) {
+        if (error instanceof VelaError) {
+          if (error.retryable) retry = error.code;
+          else failure = error.code;
+        } else if (!(error instanceof HttpError)) {
+          throw error;
+        } else if (error.status === 409 && error.message === 'session has been rotated') {
+          rotated = true;
+        } else if (error.status === 409 && error.message.startsWith('request submission already in flight')) {
+          retry = 'submission_in_flight';
+        } else if (error.status === 429) {
+          retry = 'submission_limit';
+        } else if (error.status === 503) {
+          retry = 'submission_unavailable';
+        } else {
+          failure = error.status === 409 ? 'request_conflict' : `submission_http_${error.status}`;
+        }
+      }
+    }
+    if (exhausted || rotated) {
+      // A prior submission may have succeeded before its response or status write was lost.
+      const exhaustedReason = `retry_exhausted:${run.last_dispatch_error ?? 'attempt_interrupted'}`;
+      try {
         velaId = await findAccepted(vela, aggregateId, requestId);
-        if (!velaId) failure = 'session_rotated';
-      } else if (error.status === 409 && error.message === 'Vela request conflict') {
-        failure = 'request_conflict';
-      } else if (!(error instanceof HttpError)) {
-        throw error;
+        if (!velaId) failure = rotated ? 'session_rotated' : exhaustedReason;
+      } catch (error) {
+        if (!(error instanceof VelaError)) throw error;
+        if (!exhausted && error.retryable) retry = error.code;
+        else failure = `${exhausted ? exhaustedReason : 'session_rotated'}:history_${error.code}`;
       }
     }
     const status = velaId ? 'accepted' : failure ? 'failed' : 'pending';
+    const backoff = retry ? initialBackoffSeconds * 2 ** (run.dispatch_attempts - 1) : 0;
     await pool.query(`UPDATE personal_agent.schedule_runs SET status = $3, vela_id = $4,
-      failure = $5, attempt_id = NULL, available_at = clock_timestamp() + interval '15 seconds'
-      WHERE request_id = $1 AND attempt_id = $2`, [id, attempt, status, velaId, failure]);
+      failure = $5, last_dispatch_error = COALESCE($6, last_dispatch_error),
+      attempt_id = NULL, available_at = clock_timestamp() + $7 * interval '1 second'
+      WHERE request_id = $1 AND attempt_id = $2`, [id, attempt, status, velaId, failure, retry, backoff]);
     return true;
   }
 
@@ -173,9 +203,10 @@ export function createScheduler(pool, { tenantId, agentId, callbackUrl }, sessio
 }
 
 async function findAccepted(vela, aggregateId, requestId) {
+  const deadline = performance.now() + 5000;
   let cursor;
   do {
-    const result = await vela.list(aggregateId, cursor);
+    const result = await vela.list(aggregateId, cursor, deadline);
     const request = result.items.find((item) => item.requestId === requestId);
     if (request) return request.id;
     cursor = result.nextCursor;
