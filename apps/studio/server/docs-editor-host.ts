@@ -4,6 +4,7 @@ import { HttpError } from './http.ts';
 export interface DocsPoc {
   studioOrigin: string;
   editorOrigin: string;
+  editorServiceOrigin?: string;
   secret: string;
   checkout?: string;
   convert?: (bytes: Buffer) => Promise<Buffer>;
@@ -18,9 +19,13 @@ export async function editorFetch(config: DocsPoc, path: string, options: {
   allowMissing?: boolean;
 } = {}): Promise<Response> {
   const { bytes, json, importToken, allowMissing } = options;
-  const response = await fetch(`${config.editorOrigin}${path}`, {
+  const response = await fetch(`${config.editorServiceOrigin ?? config.editorOrigin}${path}`, {
     method: bytes || json ? 'POST' : 'GET',
     headers: {
+      ...(config.editorServiceOrigin ? {
+        'x-forwarded-host': new URL(config.editorOrigin).host,
+        'x-forwarded-proto': 'https',
+      } : {}),
       'x-vela-docs-service': config.secret,
       ...(importToken ? { 'x-vela-docs-import': importToken } : {}),
       ...(bytes || json ? { 'Content-Type': bytes ? 'application/zip' : 'application/json', Origin: config.editorOrigin } : {}),
@@ -38,8 +43,11 @@ export async function editorFetch(config: DocsPoc, path: string, options: {
 export async function reconcileDocsImports(db: Db, config: DocsPoc): Promise<void> {
   for (let count = 0; count < 10; count++) {
     const found = await db.transaction(async (client) => {
-      const { rows: [claim] } = await client.query<{ token: string; import_started: boolean; editor_id: string | null }>(`
-        SELECT token, import_started, editor_id FROM docs_import_claims
+      const { rows: [claim] } = await client.query<{
+        token: string; import_started: boolean; editor_id: string | null; recovery_elapsed: boolean;
+      }>(`
+        SELECT token, import_started, editor_id, expires_at + interval '24 hours' <= now() AS recovery_elapsed
+        FROM docs_import_claims
         WHERE expires_at<=now() AND COALESCE(reconcile_after, expires_at)<=now()
         ORDER BY COALESCE(reconcile_after, expires_at) LIMIT 1 FOR UPDATE SKIP LOCKED`);
       if (!claim) return false;
@@ -49,6 +57,12 @@ export async function reconcileDocsImports(db: Db, config: DocsPoc): Promise<voi
           const lookup = await editorFetch(config, '/plugins/vela-studio/imported', { importToken: token });
           const { editorId } = await lookup.json();
           if (editorId !== null && (typeof editorId !== 'string' || !EDITOR_ID.test(editorId))) throw new Error('Invalid import lookup');
+          // Require a successful empty lookup after the recovery window. An unreachable host
+          // may still have a copy or an import in flight.
+          if (editorId === null && claim.recovery_elapsed) {
+            await client.query('DELETE FROM docs_import_claims WHERE token=$1', [token]);
+            return true;
+          }
           // Store the ID before trashing. The host's catalog listing excludes trashed copies.
           // Keep polling an empty result in case the host finishes an import after a lost response.
           await client.query(`UPDATE docs_import_claims SET active=false, editor_id=$2,
@@ -66,7 +80,9 @@ export async function reconcileDocsImports(db: Db, config: DocsPoc): Promise<voi
         }
         await client.query('DELETE FROM docs_import_claims WHERE token=$1', [token]);
       } catch (error) {
-        await client.query("UPDATE docs_import_claims SET active=false, reconcile_after=now()+interval '1 minute' WHERE token=$1", [token]);
+        await client.query(`UPDATE docs_import_claims SET active=false,
+          reconcile_after=now()+CASE WHEN editor_id IS NULL THEN interval '1 hour' ELSE interval '1 minute' END
+          WHERE token=$1`, [token]);
         console.warn('Docs import reconciliation will retry', error instanceof Error ? error.message : 'Unknown error');
       }
       return true;

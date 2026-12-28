@@ -16,9 +16,13 @@ function equalSecret(value, secret) {
 }
 
 async function access(ctx, action, fields) {
-  const response = await ctx.fetch(`${ctx.config.studioOrigin}/api/studio/docs-editor-access`, {
+  const { studioOrigin, studioServiceOrigin, secret } = ctx.config;
+  const response = await ctx.fetch(`${studioServiceOrigin ?? studioOrigin}/api/studio/docs-editor-access`, {
     method: 'POST', redirect: 'error',
-    headers: { 'content-type': 'application/json', 'x-vela-docs-service': ctx.config.secret },
+    headers: {
+      ...(studioServiceOrigin ? { 'x-forwarded-host': new URL(studioOrigin).host } : {}),
+      'content-type': 'application/json', 'x-vela-docs-service': secret,
+    },
     body: JSON.stringify({ action, ...fields }),
   });
   if (response.status >= 500) throw new Error('Studio could not verify the editor grant.');
@@ -126,6 +130,7 @@ export default {
   name: 'Vela Studio Docs',
   config: {
     studioOrigin: { type: 'string', required: true },
+    studioServiceOrigin: { type: 'string' },
     secret: { type: 'secret', required: true },
   },
   validate(config) {
@@ -134,6 +139,12 @@ export default {
     const loopback = studio?.protocol === 'http:' && studio.hostname === '127.0.0.1' && studio.port !== '';
     if (!HEX.test(config.secret) || studio?.origin !== config.studioOrigin || (!https && !loopback)) {
       return 'Use a 32-byte hex service secret and an HTTPS or loopback Studio origin.';
+    }
+    if (config.studioServiceOrigin !== undefined) {
+      const service = URL.parse(config.studioServiceOrigin);
+      if (!https || service?.protocol !== 'http:' || service.origin !== config.studioServiceOrigin) {
+        return 'studioServiceOrigin requires public HTTPS and an internal HTTP origin.';
+      }
     }
   },
   auth: {

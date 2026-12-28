@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer, type Server } from 'node:http';
+import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +15,7 @@ import { docsPocConfig } from '../../server/routes/docs-poc.ts';
 import { fakeVela } from '../../poc/open-artifacts/fake-vela.ts';
 
 import { convertMarkdown, docsCheckout } from '../../server/docs-converter.ts';
-import { reconcileDocsImports } from '../../server/docs-editor-host.ts';
+import { editorFetch, reconcileDocsImports } from '../../server/docs-editor-host.ts';
 import { DOCS_MEDIA_TYPE, MARKDOWN_MEDIA_TYPE } from '../../shared/docs-poc.ts';
 
 const secret = 'b'.repeat(64);
@@ -62,6 +62,70 @@ test('Docs editor is off by default and requires OIDC and isolated editor origin
   assert.throws(() => docsPocConfig({ ...production, STUDIO_DOCS_EDITOR_ORIGIN: 'https://editor.studio.example.test' }), /distinct HTTPS/);
   assert.throws(() => docsPocConfig({ ...production, STUDIO_DOCS_EDITOR_ORIGIN: 'http://editor.example.invalid' }), /distinct HTTPS/);
   assert.throws(() => docsPocConfig({ ...production, STUDIO_DOCS_EDITOR_ORIGIN: 'https://editor.example.invalid/path' }), /distinct HTTPS/);
+  const service = { STUDIO_DOCS_EDITOR_SERVICE_ORIGIN: 'http://studio-editor.vela-studio.svc.cluster.local:4900' };
+  assert.equal(docsPocConfig({ ...production, ...service })?.editorServiceOrigin, service.STUDIO_DOCS_EDITOR_SERVICE_ORIGIN);
+  assert.throws(() => docsPocConfig({ ...config, ...service }), /requires public HTTPS/);
+  assert.throws(() => docsPocConfig({ ...production, STUDIO_DOCS_EDITOR_SERVICE_ORIGIN: 'http://studio-editor/path' }), /internal HTTP origin/);
+});
+
+test('Docs HTTPS bridge uses internal services and preserves public launch and request origins', async (t) => {
+  const { default: plugin } = await import(new URL('../../poc/open-artifacts/host-plugin.mjs', import.meta.url).href);
+  const studioOrigin = 'https://studio.example.test';
+  const editorOrigin = 'https://editor.example.invalid';
+  const code = 'c'.repeat(64);
+  const editorId = 'art_synthetic1234';
+  const received: { path: string | undefined; headers: IncomingHttpHeaders; body: string }[] = [];
+  const internal = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received.push({ path: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
+    res.end(JSON.stringify({ editorId, token: 'd'.repeat(64) }));
+  });
+  const serviceOrigin = await listen(internal);
+  t.after(() => close(internal));
+  const config = { studioOrigin, studioServiceOrigin: serviceOrigin, secret };
+  assert.equal(plugin.validate(config), undefined);
+  assert.match(plugin.validate({ ...config, studioServiceOrigin: `${serviceOrigin}/path` }), /internal HTTP origin/);
+  const launch = plugin.routes.find(({ path }: { path: string }) => path === '/launch');
+  const submit = (origin: string) => launch.handler({ request: new Request(`${editorOrigin}/plugins/vela-studio/launch`, {
+    method: 'POST', headers: { origin }, body: new URLSearchParams({ code }),
+  }) }, { config, host: { appOrigin: editorOrigin }, fetch }) as Promise<Response>;
+  assert.equal((await submit(serviceOrigin)).status, 403);
+  assert.equal(received.length, 0);
+  const response = await submit(studioOrigin);
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get('location'), `/plugins/vela-studio/edit/${editorId}`);
+  assert.match(response.headers.get('set-cookie') ?? '', /; Secure$/);
+  const callback = received[0]!;
+  assert.equal(callback.path, '/api/studio/docs-editor-access');
+  assert.equal(callback.headers['x-forwarded-host'], new URL(studioOrigin).host);
+  assert.equal(callback.headers['x-vela-docs-service'], secret);
+  assert.deepEqual(JSON.parse(callback.body), { action: 'redeem', hash: digest(code) });
+  const imported = await editorFetch({ studioOrigin, editorOrigin, editorServiceOrigin: serviceOrigin, secret },
+    '/api/open-artifacts.artifacts.import', { bytes: Buffer.from('synthetic ZIP') });
+  await imported.body?.cancel();
+  const request = received[1]!;
+  assert.equal(request.path, '/api/open-artifacts.artifacts.import');
+  assert.equal(request.headers.origin, editorOrigin);
+  assert.equal(request.headers['x-forwarded-host'], new URL(editorOrigin).host);
+  assert.equal(request.headers['x-forwarded-proto'], 'https');
+  assert.equal(request.body, 'synthetic ZIP');
+});
+
+const checkout = docsCheckout(process.env.OPEN_ARTIFACTS_CHECKOUT);
+test('Pinned Markdown converter preserves embedded PNGs in the validated Docs archive', { skip: !checkout }, async (t) => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRfcAAAAASUVORK5CYII=';
+  const markdown = Buffer.from(`# Release notes\n\n![Pixel](data:image/png;base64,${png})`);
+  const zip = await convertMarkdown(markdown, checkout!);
+  await assert.rejects(validateDocsSource(zip), /Invalid Docs ZIP/);
+  await validateDocsSource(zip, true);
+  const blob = /"blob":"blob\/([a-f0-9]{32})"/.exec(JSON.stringify((await readDocsSnapshot(zip)).document))?.[1];
+  assert.ok(blob);
+  const directory = await mkdtemp(join(tmpdir(), 'docs-converter-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, 'markdown.zip');
+  await writeFile(file, zip);
+  assert.deepEqual(execFileSync('unzip', ['-p', file, `document/_blobs/${blob}.png`]), Buffer.from(png, 'base64'));
 });
 
 test('Docs source accepts the restricted file layout and rejects extra files and bad ZIPs', async (t) => {
@@ -86,6 +150,46 @@ test('Docs snapshot skips malformed and non-selection anchors individually', asy
 });
 
 const databaseUrl = process.env.STUDIO_TEST_DATABASE_URL;
+test('Docs reconciliation retires only confirmed empty claims past the late import window', { skip: !databaseUrl }, async (t) => {
+  const db = await openDb({ connectionString: databaseUrl!, schema: `studio_docs_claims_${process.pid}` });
+  t.after(async () => { await db.query(`DROP SCHEMA ${db.schema} CASCADE`); await db.close(); });
+  await db.query(`INSERT INTO docs_import_claims
+    (tenant_id,owner_subject,source_request,source_artifact,token,expires_at,import_started,active)
+    VALUES ('tenant','owner','request','source','empty',now()-interval '25 hours',true,false),
+           ('tenant','owner','request','source','late',now()-interval '1 hour',true,false),
+           ('tenant','owner','request','source','outage',now()-interval '25 hours',true,false)`);
+  const id = 'art_latearrival1234';
+  let lateArrived = false;
+  let recovered = false;
+  const actions: string[] = [];
+  const editor = createServer((req, res) => {
+    const token = req.headers['x-vela-docs-import'];
+    if (req.url === '/plugins/vela-studio/imported') {
+      if (token === 'outage' && !recovered) return res.writeHead(503).end();
+      return res.end(JSON.stringify({ editorId: token === 'late' && lateArrived ? id : null }));
+    }
+    assert.equal(token, 'late');
+    actions.push(req.url!);
+    res.end('{}');
+  });
+  const editorOrigin = await listen(editor);
+  t.after(() => close(editor));
+  const config = { studioOrigin: 'http://127.0.0.1:8787', editorOrigin, secret };
+  await reconcileDocsImports(db, config);
+  assert.deepEqual(await db.query(`SELECT token, reconcile_after > now() AS deferred, editor_id
+    FROM docs_import_claims ORDER BY token`), [
+    { token: 'late', deferred: true, editor_id: null },
+    { token: 'outage', deferred: true, editor_id: null },
+  ]);
+  assert.deepEqual(actions, []);
+  lateArrived = true;
+  recovered = true;
+  await db.query("UPDATE docs_import_claims SET expires_at=now()-interval '25 hours', reconcile_after=now()-interval '1 second'");
+  await reconcileDocsImports(db, config);
+  assert.deepEqual(actions, ['/api/open-artifacts.artifacts.delete', '/api/open-artifacts.artifacts.purge']);
+  assert.deepEqual(await db.query('SELECT token FROM docs_import_claims'), []);
+});
+
 test('Docs ownership, concurrent import, revocable grants, and version-bound feedback', { skip: !databaseUrl, timeout: 40_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'docs-poc-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -94,7 +198,6 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
   const db = await openDb({ connectionString: databaseUrl!, schema: `studio_docs_poc_${process.pid}`, max: 1 });
   t.after(async () => { await db.query(`DROP SCHEMA ${db.schema} CASCADE`); await db.close(); });
   const markdown = Buffer.from('# Synthetic milestone\n\n**Release notes**');
-  const checkout = docsCheckout(process.env.OPEN_ARTIFACTS_CHECKOUT);
   const vela = fakeVela(markdown, MARKDOWN_MEDIA_TYPE);
   const velaBase = await listen(vela.server);
   t.after(() => close(vela.server));
@@ -245,6 +348,22 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
   assert.equal((await service('redeem', digest(launch.code))).status, 404);
   assert.equal((await service('role', digest(grant.token), 'art_other123456')).status, 404);
   assert.equal((await service('role', digest(grant.token), editorId)).status, 200);
+  const publicStudio = 'https://studio.example.test';
+  const callbackApp = createApp({ db, velaBase, velaKey: vela.key,
+    oidc: createOidc(db, { issuer: 'https://idp.example.test', publicUrl: publicStudio, clientId: 'studio',
+      clientSecret: 'synthetic', tenantId: 'synthetic-tenant', allowedEmails: [], allowedGroups: [] }),
+    docsPoc: { studioOrigin: publicStudio, editorOrigin: 'https://editor.example.invalid', secret },
+  });
+  const callbackServer = createServer((req, res) => void callbackApp(req, res));
+  const callbackOrigin = await listen(callbackServer);
+  t.after(() => close(callbackServer));
+  const forwardedCallback = (host: string, credential: string) => fetch(`${callbackOrigin}/api/studio/docs-editor-access`, {
+    method: 'POST', headers: { 'x-forwarded-host': host, 'x-vela-docs-service': credential },
+    body: JSON.stringify({ action: 'identity', hash: digest(grant.token), editorId }),
+  });
+  assert.equal((await forwardedCallback('studio.example.test', secret)).status, 200);
+  assert.equal((await forwardedCallback('studio.example.test', '0'.repeat(64))).status, 404);
+  assert.equal((await forwardedCallback('other.example.test', secret)).status, 404);
   const bobPath = paths(bob.id, bobArtifact);
   await db.query(`INSERT INTO docs_import_claims (tenant_id, owner_subject, source_request, source_artifact, token, expires_at)
     VALUES ('synthetic-tenant','bob',$1,$2,'abandoned',now()-interval '1 second')`, [bob.id, bobArtifact]);

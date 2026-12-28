@@ -37,8 +37,15 @@ export function docsPocConfig(env: NodeJS.ProcessEnv): DocsPoc | undefined {
   if (studio?.origin !== studioOrigin || editor?.origin !== editorOrigin || (!loopback && !https)) {
     throw new Error('Docs editor requires distinct HTTPS origins or distinct loopback origins with Studio on STUDIO_PUBLIC_URL');
   }
+  const editorServiceOrigin = env.STUDIO_DOCS_EDITOR_SERVICE_ORIGIN;
+  if (editorServiceOrigin !== undefined) {
+    const service = URL.parse(editorServiceOrigin);
+    if (!https || service?.protocol !== 'http:' || service.origin !== editorServiceOrigin) {
+      throw new Error('STUDIO_DOCS_EDITOR_SERVICE_ORIGIN requires public HTTPS and an internal HTTP origin');
+    }
+  }
   const checkout = docsCheckout(env.OPEN_ARTIFACTS_CHECKOUT);
-  return { studioOrigin, editorOrigin, secret, checkout };
+  return { studioOrigin, editorOrigin, editorServiceOrigin, secret, checkout };
 }
 
 interface Copy {
@@ -273,8 +280,13 @@ export async function docsRoutes(ctx: RouteContext, config: DocsPoc | undefined,
 export async function docsEditorAccess(ctx: RouteContext, config: DocsPoc | undefined, req: IncomingMessage, res: ServerResponse) {
   res.setHeaders(new Headers(PRIVATE));
   const auth = req.headers['x-vela-docs-service'];
-  if (!config || !ctx.vela.key || req.method !== 'POST' || req.headers.host !== new URL(config.studioOrigin).host ||
-      typeof auth !== 'string' || !SHA.test(auth) || !timingSafeEqual(Buffer.from(auth), Buffer.from(config.secret))) {
+  if (!config || !ctx.vela.key || req.method !== 'POST' || typeof auth !== 'string' ||
+      !SHA.test(auth) || !timingSafeEqual(Buffer.from(auth), Buffer.from(config.secret))) {
+    throw new HttpError(404, 'not found');
+  }
+  const studio = new URL(config.studioOrigin);
+  if (req.headers.host !== studio.host &&
+      !(studio.protocol === 'https:' && req.headers['x-forwarded-host'] === studio.host)) {
     throw new HttpError(404, 'not found');
   }
   const { action, hash, hashes, editorId } = pick(await readJson(req), ['action', 'hash', 'hashes', 'editorId']);
