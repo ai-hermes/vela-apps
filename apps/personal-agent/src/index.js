@@ -1,7 +1,7 @@
 import { Pool } from 'pg';
 import { createApp } from './app.js';
 import { aggregatePattern, uuidPattern, webUrl } from './http.js';
-import { callbackPath } from './notifications.js';
+import { callbackPath, startNotificationRetention } from './notifications.js';
 import { createScheduler, startScheduler } from './scheduler.js';
 import { createSessions, migrate } from './store.js';
 import { createVela } from './vela.js';
@@ -50,12 +50,13 @@ pool.on('error', (error) => console.error('personal-agent idle database connecti
 await migrate(pool);
 const server = createApp(pool, options);
 server.listen(port, process.env.HOST ?? '127.0.0.1', () => console.log(`personal-agent listening on ${server.address().port}`));
+const stopNotificationRetention = startNotificationRetention(pool);
 const stopScheduler = options.callbackSecret ? startScheduler(createScheduler(pool, {
   ...options, callbackUrl: new URL(callbackPath, options.publicUrl).href,
 }, createSessions(pool, options), createVela(options))) : undefined;
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, async () => {
-    await Promise.all([stopScheduler?.(), new Promise((done) => server.close(done))]);
+    await Promise.all([stopScheduler?.(), stopNotificationRetention(), new Promise((done) => server.close(done))]);
     await pool.end();
   });
 }

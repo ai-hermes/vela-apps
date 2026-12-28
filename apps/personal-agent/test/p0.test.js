@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { Pool } from 'pg';
+import { pruneNotifications } from '../src/notifications.js';
 import { withOwner } from '../src/scheduler.js';
 
 const tenantId = 'same-tenant';
@@ -567,6 +568,15 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
         const b = await submitted(bobPrompt);
         b.status = 'failed';
         b.failure = { kind: 'actor_failed', reason: 'test failure' };
+        const redrive = { ...event('request.waiting', b), occurredAt: new Date(Date.now() - 91 * 86400_000).toISOString() };
+        await pool.query(`INSERT INTO personal_agent.callback_receipts (tenant_id, agent_id, delivery_id, expires_at)
+          VALUES ($1, $2, $3, now() - interval '1 second')`, [tenantId, agentId, redrive.id]);
+        await pruneNotifications(pool);
+        assert.equal((await pool.query('SELECT 1 FROM personal_agent.callback_receipts WHERE delivery_id = $1', [redrive.id])).rowCount, 0);
+        const beforeRedrive = detailCalls;
+        await expect(deliver({ ...redrive, attempt: 2 }), 204);
+        assert.equal(detailCalls, beforeRedrive);
+        assert.deepEqual(await list(bob), []);
         await expect(deliver(event('request.failed', b)), 204);
         const [bobNotification] = await list(bob);
         assert.equal((await list(bob)).length, 1);
@@ -574,11 +584,61 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
         assert.deepEqual(bobNotification.result, b.failure);
         assert.deepEqual(await list(alice), [read]);
         await expect(api(worker, alice, `notifications/${bobNotification.id}/read`, 'POST'), 404);
+
+        await withOwner(pool, { tenantId, agentId }, { issuer: idp.provider, subject: 'alice' }, (db) =>
+          db.query("UPDATE personal_agent.notifications SET created_at = now() - interval '91 days' WHERE id = $1", [read.id]));
+        await pool.query("UPDATE personal_agent.callback_receipts SET expires_at = now() - interval '1 second' WHERE delivery_id = $1",
+          [awaiting.id]);
+        await pruneNotifications(pool);
+        assert.deepEqual(await list(alice), []);
+        assert.deepEqual(await list(bob), [bobNotification]);
+        const { rows: receipts } = await pool.query(`SELECT delivery_id FROM personal_agent.callback_receipts
+          WHERE delivery_id IN ($1, $2)`, [awaiting.id, completion.id]);
+        assert.deepEqual(receipts.map(({ delivery_id }) => delivery_id), [completion.id]);
+        const lookups = detailCalls;
+        await expect(deliver({ ...completion, attempt: 4 }), 204);
+        await expect(deliver(event('request.waiting', a)), 204);
+        assert.equal(detailCalls, lookups);
+        assert.deepEqual(await list(alice), []);
+        await expect(api(worker, alice, readPath, 'POST'), 404);
       } finally {
         detailUnavailable = false;
         hold.release.resolve();
         holds.delete(alicePrompt);
       }
+    });
+
+    await t.test('notification keyset pages are bounded, owner-scoped and preserve microsecond ordering', async () => {
+      const ids = Array.from({ length: 53 }, (_, index) =>
+        `00000000-0000-4000-8000-${String(100 + index).padStart(12, '0')}`);
+      await withOwner(pool, { tenantId, agentId }, { issuer: idp.provider, subject: 'alice' }, async (db, owner) => {
+        await db.query(`INSERT INTO personal_agent.notifications (id, owner, schedule_id, vela_request_id, status, created_at)
+          SELECT id, $2, id, id, 'completed', date_trunc('second', now()) +
+            CASE WHEN ord <= 52 THEN interval '1 microsecond' ELSE interval '0 microseconds' END
+          FROM unnest($1::uuid[]) WITH ORDINALITY AS items(id, ord)`, [ids, owner]);
+      });
+      // Row 53 has the highest UUID but belongs last because its timestamp is older.
+      const expected = [...ids.slice(0, 52).reverse(), ids[52]];
+      const page = async (query = '') => (await (await expect(api(restarted, alice, `notifications${query}`), 200)).json());
+      const first = await page();
+      assert.deepEqual(first.notifications.map(({ id }) => id), expected.slice(0, 50));
+      assert.ok(first.nextCursor);
+      assert.equal((await page('?limit=100')).notifications.length, 53);
+      await withOwner(pool, { tenantId, agentId }, { issuer: idp.provider, subject: 'alice' }, (db) =>
+        db.query("UPDATE personal_agent.notifications SET created_at = now() - interval '91 days' WHERE id = $1", [expected[49]]));
+      await pruneNotifications(pool);
+      const second = await page(`?limit=2&cursor=${first.nextCursor}`);
+      assert.deepEqual(second.notifications.map(({ id }) => id), expected.slice(50, 52));
+      const third = await page(`?limit=2&cursor=${second.nextCursor}`);
+      assert.deepEqual(third.notifications.map(({ id }) => id), expected.slice(52));
+      assert.equal(third.nextCursor, null);
+      assert.equal((await page('?limit=100')).notifications.length, 52);
+      for (const query of ['limit=0', 'limit=101', 'limit=1.0', 'limit=1&limit=2', 'cursor=', 'cursor=broken', 'offset=1']) {
+        await expect(api(restarted, alice, `notifications?${query}`), 400);
+      }
+      const otherOwner = await (await expect(api(restarted, bob, `notifications?cursor=${first.nextCursor}`), 200)).json();
+      assert.ok(otherOwner.notifications.every(({ id }) => !ids.includes(id)));
+      assert.equal(otherOwner.nextCursor, null);
     });
   } finally {
     for (const { hold } of slow) hold.release.resolve();

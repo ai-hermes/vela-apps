@@ -53,10 +53,14 @@ Set `PERSONAL_VELA_CALLBACK_SECRET` to start the scheduler on each replica. Regi
 
 | Method and path | Behavior |
 | --- | --- |
-| `GET /api/notifications` | List the signed-in user's scheduled request results, newest first. |
+| `GET /api/notifications?limit=&cursor=` | List the signed-in user's scheduled request results, newest first. Both parameters are optional. |
 | `POST /api/notifications/:id/read` | Mark an owned notification read and return it. Repeated calls preserve `readAt`. |
 
 The callback receiver follows [Vela's callback contract](https://github.com/ai-hermes/vela/blob/main/docs/callbacks.md). It verifies the HMAC over the timestamp and raw bytes with a five-minute clock tolerance, then reconciles the matching scheduled request with the Vela detail endpoint. Nonterminal waiting events are acknowledged. A waiting delivery can record the terminal result if the request has already settled. Delivery receipts and notifications commit together, and each Vela request produces at most one notification. The result is Vela's `answer` or `failure` from request detail.
+
+The list returns `{ notifications, nextCursor }` in descending `(createdAt, id)` order. The default page size is 50 and `limit` accepts integers from 1 to 100. Pass `nextCursor` unchanged as `cursor` for the next page. A `null` cursor signals the end. New results appear on a fresh first page. Expired results can disappear between pages.
+
+The app prunes read and unread notifications 90 days after creation and delivery receipts 90 days after the later of receipt and event occurrence. Existing receipts without a timestamp get 90 days from migration. Cleanup runs at startup and every minute in bounded batches across replicas, including when callback dispatch is paused. Signed request callbacks whose `occurredAt` is at least 90 days old are acknowledged without reconciliation, including manual redrives. The run retains a record that its terminal notification was created, so a different delivery cannot recreate a pruned result.
 
 ### Ownership schema
 
