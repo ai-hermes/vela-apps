@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { z } from 'zod';
 import { HttpError, json, parse, readJson, uuidPattern } from './http.js';
@@ -11,6 +12,8 @@ const submission = z.strictObject({
   prompt: z.string().trim().min(1).refine((prompt) => !prompt.includes('\0') && prompt.isWellFormed() && Buffer.byteLength(prompt) <= 64 * 1024),
 });
 const sessionPath = /^\/api\/sessions\/([a-z0-9-]{1,63})\/(rotate|requests)$/;
+const webRoot = new URL('../web/dist/', import.meta.url);
+const contentTypes = { js: 'text/javascript', css: 'text/css' };
 
 export function createApp(pool, options) {
   const oidc = createOidc(pool, options);
@@ -25,8 +28,18 @@ export function createApp(pool, options) {
       const method = req.method;
       if (method === 'GET' && pathname === '/healthz') return json(res, 200, { status: 'ok' });
       if (pathname === '/mcp') return await memory(req, res);
+      if (method === 'GET' && pathname === '/auth/callback' && req.headers['sec-fetch-mode'] === 'navigate' &&
+          req.headers.accept?.includes('text/html') && await webFile('index.html')) {
+        const writeHead = res.writeHead.bind(res);
+        // The OIDC handler owns the callback. Only change the landing page for browser navigation.
+        res.writeHead = (status, headers) => writeHead(status,
+          status === 303 && headers?.Location === '/auth/session' ? { ...headers, Location: '/' } : headers);
+      }
       if (await oidc.route(req, res, url)) return;
-      if (!pathname.startsWith('/api/')) throw new HttpError(404, 'route not found');
+      if (!pathname.startsWith('/api/')) {
+        if (await serveWeb(req, res, pathname)) return;
+        throw new HttpError(404, 'route not found');
+      }
       const user = await oidc.identity(req);
       if (!user) throw new HttpError(401, 'login required');
       if (method === 'POST') {
@@ -77,6 +90,31 @@ export function createApp(pool, options) {
       json(res, 503, { error: 'personal agent unavailable' });
     }
   });
+}
+
+async function webFile(path) {
+  try {
+    return await readFile(new URL(path, webRoot));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+async function serveWeb(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const asset = /^\/assets\/[\w-]+-[\w-]+\.(js|css)$/.exec(pathname);
+  if (!asset && pathname !== '/' && pathname !== '/signed-out') return false;
+  const file = await webFile(asset ? pathname.slice(1) : 'index.html');
+  if (!file) return false;
+  res.writeHead(200, {
+    'Content-Type': `${asset ? contentTypes[asset[1]] : 'text/html'}; charset=utf-8`,
+    'Content-Length': file.length,
+    'Cache-Control': asset ? 'public, max-age=31536000, immutable' : 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+  });
+  res.end(req.method === 'HEAD' ? undefined : file);
+  return true;
 }
 
 const empty = z.strictObject({});
