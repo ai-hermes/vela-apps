@@ -27,42 +27,59 @@ const docs = {
   ref: { ...artifact.ref, name: 'notes.zip' },
 };
 const foreignDocs = { artifact: { ...docs.artifact, id: 'art-foreign', requestId: 'req-2', name: 'other.zip' }, ref: docs.ref };
+const plain = { ...artifact, artifact: { ...artifact.artifact, tenantId: options.tenantId, requestId: 'req-1' } };
+type ListedArtifact = typeof docs & { artifact: { createdAt?: string } };
+let artifactPages: Map<string | null, { items: ListedArtifact[]; nextCursor: string | null }> | undefined;
 let sourceExpired = false;
 let editorReady = true;
+let editorProbes = 0;
+let clockOffset = 0;
+let feedbackStatus = 'completed';
+let feedbackUnavailable = false;
 const quota = {
   effective: { maxConcurrent: 16, rpm: 60, dailyTokens: 10_000_000 },
   usage: { concurrent: 3, rpm: 7, dailyTokens: 1_520_033, day: '2026-12-27' },
 };
-const calls: Array<{ path: string; auth: string | null; cookie: string | null }> = [];
+const calls: Array<{ path: string; auth: string | null; query: URLSearchParams }> = [];
 const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
   const headers = new Headers(init?.headers);
-  calls.push({ path: url.pathname, auth: headers.get('authorization'), cookie: headers.get('cookie') });
+  calls.push({ path: url.pathname, auth: headers.get('authorization'), query: url.searchParams });
   const json = (status: number, body: unknown) => Response.json(body, { status });
   if (url.pathname === '/v1/quota') return json(200, quota);
   if (url.pathname === '/v1/artifacts') {
     assert.equal(url.searchParams.get('source'), 'agent');
-    if (url.searchParams.get('cursor') === 'next-artifacts') return json(200, { items: [], nextCursor: null });
-    return json(200, { items: [
-      { ...artifact, artifact: { ...artifact.artifact, tenantId: options.tenantId, requestId: 'req-1' } },
-      ...(sourceExpired ? [] : [docs]), foreignDocs,
-    ], nextCursor: 'next-artifacts' });
+    assert.equal(url.searchParams.get('limit'), '100');
+    const cursor = url.searchParams.get('cursor');
+    if (artifactPages) {
+      const page = artifactPages.get(cursor);
+      return page ? json(200, page) : json(400, { error: 'unknown cursor' });
+    }
+    return json(200, { items: [plain, ...(sourceExpired ? [] : [docs]), foreignDocs], nextCursor: null });
   }
   if (url.pathname === '/v1/artifacts/art-docs' && sourceExpired) return json(410, { error: 'expired' });
   if (url.pathname === '/v1/requests' && url.searchParams.get('aggregateId') === 'agg-u1') {
-    return json(200, { items: [{ id: 'req-1', aggregateId: 'agg-u1', status: 'completed' }], nextCursor: null });
+    if (feedbackUnavailable) return json(503, { error: 'unavailable' });
+    const row = { id: 'req-feedback', tenantId: options.tenantId, aggregateId: 'agg-u1', agentId: 'agent-a',
+      status: feedbackStatus };
+    return json(200, { items: [
+      { id: 'req-1', aggregateId: 'agg-u1', status: 'completed' },
+      row,
+      { ...row, id: 'req-other-aggregate', aggregateId: 'agg-u2' },
+      { ...row, id: 'req-other-tenant', tenantId: 'other-tenant' },
+      { ...row, id: 'req-other-agent', agentId: 'agent-b' },
+    ], nextCursor: 'older-requests' });
   }
   if (url.pathname === '/v1/requests/req-1') {
     return json(200, { request: { id: 'req-1', tenantId: options.tenantId, aggregateId: 'agg-u1', agentId: 'agent-a',
-      status: 'completed', producedArtifacts: sourceExpired ? [artifact] : [artifact, docs] } });
+      status: 'completed', producedArtifacts: sourceExpired ? [artifact] : [artifact, docs,
+        ...[...artifactPages?.values() ?? []].flatMap(({ items }) => items.filter(({ artifact: item }) =>
+          item.requestId === 'req-1' && item.id !== 'art-unlinked')),
+      ] } });
   }
   if (url.pathname === '/v1/requests/req-2') {
     return json(200, { request: { id: 'req-2', tenantId: options.tenantId, aggregateId: 'agg-u2', agentId: 'agent-a',
       status: 'completed', producedArtifacts: [foreignDocs] } });
-  }
-  if (url.pathname === '/v1/requests/req-feedback') {
-    return json(200, { request: { id: 'req-feedback', tenantId: options.tenantId, aggregateId: 'agg-u1',
-      agentId: 'agent-a', status: 'completed' } });
   }
   if (url.pathname === '/v1/artifacts/art-1/download-url') {
     return json(200, { download: { url: '/v1/artifacts/download/token-1' } });
@@ -101,13 +118,17 @@ before(async () => {
   const oidc = createOidc(db, options);
   await claimAggregate(db, 'user-1', { aggregateId: 'agg-u1' });
   await claimAggregate(db, 'user-2', { aggregateId: 'agg-u2' });
-  editor = createServer((_req, res) => res.writeHead(editorReady ? 200 : 503).end());
+  editor = createServer((_req, res) => {
+    editorProbes += 1;
+    res.writeHead(editorReady ? 200 : 503).end();
+  });
   await new Promise<void>((resolve) => editor.listen(0, '127.0.0.1', resolve));
   let app: ReturnType<typeof createApp>;
   server = createServer((req, res) => void app(req, res));
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   app = createApp({ db, oidc, velaBase: 'http://vela.test', velaKey: 'server-only-tenant-key', fetchImpl,
+    now: () => new Date(Date.now() + clockOffset),
     docsPoc: { studioOrigin: base, editorOrigin: `http://127.0.0.1:${(editor.address() as AddressInfo).port}`, secret: 'b'.repeat(64) } });
   await db.query(
     `INSERT INTO oidc_sessions(token_hash,subject,issuer,display_name,email,tenant_id,csrf_token,expires_at) VALUES
@@ -134,10 +155,15 @@ test('artifact center scopes listings, edit state and existing Docs receipts to 
   t.after(async () => {
     editorReady = true;
     sourceExpired = false;
+    feedbackUnavailable = false;
+    feedbackStatus = 'completed';
+    clockOffset += 6_000;
     await claimAggregate(db, 'user-1', { aggregateId: 'agg-u1' });
   });
   assert.equal((await request(center)).status, 401);
-  const all = await request(center, alice);
+  const probesBefore = editorProbes;
+  const [all, concurrentDetail] = await Promise.all([request(center, alice), request(detail, alice)]);
+  assert.equal(JSON.parse(concurrentDetail.text).artifact.edit, 'ready');
   assert.equal(all.status, 200);
   assert.match(all.text, /report\.txt/);
   assert.doesNotMatch(all.text, /art-foreign/);
@@ -145,12 +171,12 @@ test('artifact center scopes listings, edit state and existing Docs receipts to 
   assert.deepEqual(JSON.parse(filtered.text).items.map(({ id, edit }: { id: string; edit: string }) => [id, edit]), [
     ['art-docs', 'ready'],
   ]);
-  assert.equal(JSON.parse(filtered.text).nextCursor, 'next-artifacts');
-  assert.deepEqual((await request(`${center}?cursor=next-artifacts`, alice)).body, { items: [], nextCursor: null });
+  assert.equal(JSON.parse(filtered.text).nextCursor, null);
   assert.doesNotMatch((await request(center, bob)).text, /art-docs|notes\.zip/);
   assert.equal((await request(detail, bob)).status, 404);
   assert.equal((await request(`${center}/req-1/art-foreign`, alice)).status, 404);
   assert.deepEqual(JSON.parse((await request(detail, alice)).text).feedback, []);
+  assert.equal(editorProbes, probesBefore + 1);
 
   const createdAt = '2026-12-28T01:02:03.000Z';
   await db.query(`INSERT INTO docs_copies VALUES ($1,'user-1','req-1','art-docs','digest','agent-a','agg-u1','art_copy')`, [options.tenantId]);
@@ -161,7 +187,10 @@ test('artifact center scopes listings, edit state and existing Docs receipts to 
            ('art_copy','thread','foreign','user-2','version','key-3',$1,$2,NULL)`,
   ['User-approved feedback.\n{"comment":{"text":"Clarify   this date."},"document":"private-draft"}', createdAt, '2026-12-27T01:02:03Z']);
   const receipts = await request('/api/studio/docs-poc/req-1/art-docs/receipts', alice);
+  const beforeHistory = calls.length;
   const history = await request(detail, alice);
+  assert.deepEqual(calls.slice(beforeHistory).map(({ path }) => path), ['/v1/requests/req-1', '/v1/requests']);
+  assert.deepEqual(Object.fromEntries(calls.at(-1)!.query), { aggregateId: 'agg-u1', agentId: 'agent-a', limit: '100' });
   assert.equal(receipts.status, 200);
   const { artifact: item, feedback } = JSON.parse(history.text);
   assert.equal(item.aggregateId, 'agg-u1');
@@ -176,7 +205,15 @@ test('artifact center scopes listings, edit state and existing Docs receipts to 
   assert.doesNotMatch(history.text, /private-draft|art_copy/);
 
   editorReady = false;
+  assert.equal(JSON.parse((await request(detail, alice)).text).artifact.edit, 'ready');
+  clockOffset += 6_000;
   assert.equal(JSON.parse((await request(detail, alice)).text).artifact.edit, 'unavailable');
+  assert.equal(editorProbes, probesBefore + 2);
+  editorReady = true;
+  assert.equal(JSON.parse((await request(detail, alice)).text).artifact.edit, 'unavailable');
+  clockOffset += 6_000;
+  assert.equal(JSON.parse((await request(detail, alice)).text).artifact.edit, 'ready');
+  assert.equal(editorProbes, probesBefore + 3);
   const download = await request('/api/studio/artifacts/produced/req-1/art-docs/download', alice);
   assert.equal(download.status, 200);
   assert.equal(download.text, 'synthetic docs bytes');
@@ -184,8 +221,81 @@ test('artifact center scopes listings, edit state and existing Docs receipts to 
   const expired = JSON.parse((await request(detail, alice)).text);
   assert.equal(expired.artifact.edit, 'expired');
   assert.deepEqual(expired.feedback, feedback);
+
+  const mismatches = ['req-other-aggregate', 'req-other-tenant', 'req-other-agent', 'req-missing'];
+  for (const id of mismatches) {
+    await db.query(`INSERT INTO docs_feedback
+      (editor_id, thread_id, message_id, author_subject, version, request_key, prompt, vela_request_id)
+      VALUES ('art_copy','thread',$1,'user-1','version',$1,'receipt',$1)`, [id]);
+  }
+  const statuses = async () => Object.fromEntries(JSON.parse((await request(detail, alice)).text).feedback
+    .map(({ messageId, status }: { messageId: string; status: string | null }) => [messageId, status]));
+  feedbackStatus = 'admitted';
+  const withoutStatuses = { pending: null, ...Object.fromEntries(mismatches.map((id) => [id, null])) };
+  assert.deepEqual(await statuses(), { ...withoutStatuses, sent: 'admitted' });
+  feedbackStatus = 'completed';
+  assert.deepEqual(await statuses(), { ...withoutStatuses, sent: 'completed' });
+  feedbackUnavailable = true;
+  assert.deepEqual(await statuses(), { ...withoutStatuses, sent: null });
   await db.query("DELETE FROM aggregate_ownership WHERE aggregate_id = 'agg-u1'");
+  const beforeDenied = calls.length;
   assert.equal((await request(detail, alice)).status, 404);
+  assert.deepEqual(calls.slice(beforeDenied).map(({ path }) => path), ['/v1/requests/req-1']);
+});
+
+test('artifact center fills pages across mixed ownership and resumes after an opaque capped scan', {
+  skip: !DATABASE_URL,
+}, async (t) => {
+  t.after(() => { artifactPages = undefined; });
+  const center = '/api/studio/artifacts/center?editable=true';
+  const alice = 'token-user-1';
+  const bob = 'token-user-2';
+  const listed = (id: string, seed = docs): ListedArtifact => ({
+    ...seed, artifact: { ...seed.artifact, id, createdAt: '2026-12-28T00:00:00Z' },
+  });
+  const owned = Array.from({ length: 22 }, (_, i) => listed(`art-${String(99 - i)}`));
+  const unlinked = listed('art-unlinked');
+  const crossTenant = listed('art-wrong-tenant', { ...docs, artifact: { ...docs.artifact, tenantId: 'other' } });
+  artifactPages = new Map([
+    [null, { items: [foreignDocs, plain], nextCursor: 'page-2' }],
+    ['page-2', { items: [foreignDocs, unlinked, crossTenant, ...owned.slice(0, 15)], nextCursor: 'page-3' }],
+    ['page-3', { items: [foreignDocs, ...owned.slice(15)], nextCursor: null }],
+  ]);
+  function response(text: string) {
+    const { items, nextCursor } = JSON.parse(text) as { items: Array<{ id: string }>; nextCursor: string | null };
+    return { ids: items.map(({ id }) => id), cursor: nextCursor };
+  }
+  const beforeList = calls.length;
+  const first = response((await request(center, alice)).text);
+  assert.deepEqual(first.ids, owned.slice(0, 20).map(({ artifact: item }) => item.id));
+  assert.ok(first.cursor);
+  assert.equal(calls.slice(beforeList).filter(({ path }) => path === '/v1/requests/req-1').length, 1);
+  const continuation = `&cursor=${first.cursor}`;
+  assert.equal((await request(`${center}${continuation}`, bob)).status, 400);
+  assert.equal((await request(`/api/studio/artifacts/center?cursor=${first.cursor}`, alice)).status, 400);
+  const tampered = (first.cursor.startsWith('A') ? 'B' : 'A') + first.cursor.slice(1);
+  assert.equal((await request(`${center}&cursor=${tampered}`, alice)).status, 400);
+  assert.equal((await request(`${center}&cursor=page-3`, alice)).status, 400);
+  // Newer rows and a disappearing marker must neither duplicate nor skip the still-unseen rows.
+  artifactPages.set('page-3', { items: [listed('art-new'), foreignDocs, ...owned.slice(15, 19), ...owned.slice(20)], nextCursor: null });
+  assert.deepEqual(response((await request(`${center}${continuation}`, alice)).text), {
+    ids: owned.slice(20).map(({ artifact: item }) => item.id), cursor: null,
+  });
+
+  const hiddenAnchor = Buffer.from(JSON.stringify({ id: foreignDocs.artifact.id, createdAt: '2026-12-28T00:00:00Z' })).toString('base64url');
+  artifactPages = new Map(Array.from({ length: 5 }, (_, i) =>
+    [i === 0 ? null : `page-${i + 1}`, { items: [foreignDocs, plain], nextCursor: i === 4 ? hiddenAnchor : `page-${i + 2}` }]));
+  artifactPages.set(hiddenAnchor, { items: [foreignDocs, owned[0]!], nextCursor: null });
+  const beforeCap = calls.length;
+  const capped = response((await request(center, alice)).text);
+  assert.deepEqual(capped.ids, []);
+  assert.ok(capped.cursor);
+  assert.equal(calls.slice(beforeCap).filter(({ path }) => path === '/v1/artifacts').length, 5);
+  assert.doesNotMatch(Buffer.from(capped.cursor, 'base64url').toString(), /art-foreign|2026-12-28/);
+  assert.ok(!Buffer.from(capped.cursor, 'base64url').includes(hiddenAnchor));
+  assert.deepEqual(response((await request(`${center}&cursor=${capped.cursor}`, alice)).text), {
+    ids: [owned[0]!.artifact.id], cursor: null,
+  });
 });
 
 test('artifact center read API is unavailable in legacy mode', { skip: !DATABASE_URL }, async (t) => {

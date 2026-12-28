@@ -1,10 +1,11 @@
+import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DOCS_MEDIA_TYPE } from '../../shared/docs-poc.ts';
 import type { ArtifactFeedback, CenterArtifact } from '../../shared/artifact-center.ts';
 import { HttpError, idParam, sendJson } from '../http.ts';
 import { iso, type RouteContext } from '../route-context.ts';
 import { velaKeyJson } from '../vela.ts';
-import { ownedRequest } from './vela-v1.ts';
+import { ownedRequest, strictlyOlder } from './vela-v1.ts';
 
 type OwnedRequest = Awaited<ReturnType<typeof ownedRequest>>['request'];
 
@@ -18,10 +19,49 @@ interface ArtifactMetadata {
   state: string;
   expiresAt?: string;
   updatedAt?: string;
+  createdAt?: string;
 }
 
-async function editorReachable(origin?: string): Promise<boolean> {
-  if (!origin) return false;
+const CENTER_PAGE_SIZE = 20;
+const VELA_PAGE_SIZE = 100;
+const MAX_ARTIFACT_PAGES = 5;
+const REQUEST_BATCH_SIZE = 10;
+const EDITOR_CACHE_MS = 5_000;
+const editorProbes = new WeakMap<RouteContext['vela'], { expires: number; ready: Promise<boolean> }>();
+
+interface CenterCursor {
+  anchor: string | null;
+  after?: { id: string; t: string };
+}
+
+// The upstream anchor can identify another owner's artifact. Authenticate and encrypt it,
+// binding continuation to the same account, tenant and filter.
+function centerCursor(key: string, owner: string, tenant: string, editable: boolean) {
+  const secret = createHmac('sha256', key).update('studio/artifact-center/cursor/v1').digest();
+  const scope = Buffer.from(JSON.stringify([owner, tenant, editable]));
+  return {
+    seal(cursor: CenterCursor): string {
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', secret, iv).setAAD(scope);
+      const ciphertext = Buffer.concat([cipher.update(JSON.stringify(cursor)), cipher.final()]);
+      return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString('base64url');
+    },
+    open(raw: string): CenterCursor {
+      try {
+        if (raw.length > 4096) throw new Error('oversized cursor');
+        const bytes = Buffer.from(raw, 'base64url');
+        if (bytes.length <= 28 || bytes.toString('base64url') !== raw) throw new Error('invalid encoding');
+        const decipher = createDecipheriv('aes-256-gcm', secret, bytes.subarray(0, 12))
+          .setAAD(scope).setAuthTag(bytes.subarray(12, 28));
+        return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString('utf8'));
+      } catch {
+        throw new HttpError(400, 'invalid cursor');
+      }
+    },
+  };
+}
+
+async function probeEditor(origin: string): Promise<boolean> {
   try {
     const response = await fetch(origin, { redirect: 'manual', signal: AbortSignal.timeout(1500) });
     await response.body?.cancel();
@@ -29,6 +69,15 @@ async function editorReachable(origin?: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function editorReachable(ctx: RouteContext, origin?: string): Promise<boolean> {
+  if (!origin) return false;
+  const cached = editorProbes.get(ctx.vela);
+  if (cached && cached.expires > ctx.now().valueOf()) return cached.ready;
+  const entry = { expires: Infinity, ready: probeEditor(origin) };
+  editorProbes.set(ctx.vela, entry);
+  return entry.ready.finally(() => { entry.expires = ctx.now().valueOf() + EDITOR_CACHE_MS; });
 }
 
 function toArtifact(ctx: RouteContext, request: OwnedRequest, artifact: ArtifactMetadata, editorReady: boolean): CenterArtifact {
@@ -80,22 +129,81 @@ async function readFeedback(ctx: RouteContext, request: OwnedRequest, artifactId
      ORDER BY f.created_at DESC, f.thread_id, f.message_id LIMIT 50`,
     [request.tenantId, ctx.ownerSubject, request.id, artifactId, request.aggregateId, request.agentId],
   );
-  // Keep the receipt even if Vela cannot currently return the follow-up request.
-  const feedback: ArtifactFeedback[] = [];
-  for (let i = 0; i < rows.length; i += 10) {
-    feedback.push(...await Promise.all(rows.slice(i, i + 10).map(async (row) => {
-      const id = row.vela_request_id;
-      const detail = id ? await ownedRequest(ctx, id).catch(() => null) : null;
-      const followUp = detail?.request;
-      const status = followUp?.id === id && followUp?.tenantId === request.tenantId &&
-        followUp.aggregateId === request.aggregateId && followUp.agentId === request.agentId ? followUp.status : null;
-      return {
-        threadId: row.thread_id, messageId: row.message_id, version: row.version,
-        requestId: id, status, createdAt: iso(row.created_at), summary: commentSummary(row.prompt),
-      };
-    })));
+  const ids = new Set(rows.flatMap((row) => row.vela_request_id ? [row.vela_request_id] : []));
+  const statuses = new Map<string, string>();
+  if (ids.size) {
+    const result = await velaKeyJson<{
+      items: Array<Pick<OwnedRequest, 'id' | 'tenantId' | 'aggregateId' | 'agentId' | 'status'>>;
+    }>(ctx.vela, {
+      path: '/v1/requests',
+      query: { aggregateId: request.aggregateId, agentId: request.agentId, limit: VELA_PAGE_SIZE },
+    }).catch(() => null);
+    if (result?.ok && Array.isArray(result.data?.items)) {
+      for (const followUp of result.data.items) {
+        if (followUp && ids.has(followUp.id) && followUp.tenantId === request.tenantId &&
+            followUp.aggregateId === request.aggregateId && followUp.agentId === request.agentId &&
+            typeof followUp.status === 'string') {
+          statuses.set(followUp.id, followUp.status);
+        }
+      }
+    }
   }
-  return feedback;
+  // Preserve receipt history when a follow-up is outside the latest Vela page or unavailable.
+  return rows.map((row) => ({
+    threadId: row.thread_id, messageId: row.message_id, version: row.version,
+    requestId: row.vela_request_id, status: statuses.get(row.vela_request_id ?? '') ?? null,
+    createdAt: iso(row.created_at), summary: commentSummary(row.prompt),
+  }));
+}
+
+async function scanArtifacts(ctx: RouteContext, tenantId: string, onlyEditable: boolean, initial: CenterCursor) {
+  const found: Array<{ item: ArtifactMetadata; request: OwnedRequest }> = [];
+  const requests = new Map<string, Promise<OwnedRequest | null>>();
+  let { anchor, after } = initial;
+
+  function getRequest(id: string) {
+    const existing = requests.get(id);
+    if (existing) return existing;
+    const pending = ownedRequest(ctx, id).then(({ request }) =>
+      request.id === id && request.tenantId === tenantId ? request : null,
+    ).catch((error: unknown) => {
+      if (error instanceof HttpError && error.status === 404) return null;
+      throw error;
+    });
+    requests.set(id, pending);
+    return pending;
+  }
+
+  for (let pageNumber = 0; pageNumber < MAX_ARTIFACT_PAGES; pageNumber += 1) {
+    const page = await velaKeyJson<{ items: Array<{ artifact: ArtifactMetadata }>; nextCursor?: string }>(ctx.vela, {
+      path: '/v1/artifacts',
+      query: { source: 'agent', limit: VELA_PAGE_SIZE, cursor: anchor ?? undefined },
+    });
+    if (!page.ok || !Array.isArray(page.data?.items)) throw new HttpError(502, 'Vela 产物暂不可用');
+    const { items, nextCursor } = page.data;
+    const candidates = items.flatMap((entry, index) => {
+      const item = entry?.artifact;
+      if (!item?.requestId || item.tenantId !== tenantId || (onlyEditable && item.mediaType !== DOCS_MEDIA_TYPE)) return [];
+      if (after && (!item.createdAt || !strictlyOlder({ id: item.id, t: item.createdAt }, after))) return [];
+      return [{ item, index, requestId: item.requestId }];
+    });
+    for (let start = 0; start < candidates.length; start += REQUEST_BATCH_SIZE) {
+      const batch = candidates.slice(start, start + REQUEST_BATCH_SIZE);
+      const owned = await Promise.all(batch.map(({ requestId }) => getRequest(requestId)));
+      for (const [offset, { item, index }] of batch.entries()) {
+        const request = owned[offset];
+        if (!request?.producedArtifacts?.some((entry) => entry?.artifact?.id === item.id)) continue;
+        found.push({ item, request });
+        if (found.length < CENTER_PAGE_SIZE) continue;
+        if (index === items.length - 1) return { found, next: nextCursor ? { anchor: nextCursor } : null };
+        if (!item.createdAt) throw new HttpError(502, 'Vela 产物暂不可用');
+        return { found, next: { anchor, after: { id: item.id, t: item.createdAt } } };
+      }
+    }
+    if (!nextCursor) return { found, next: null };
+    anchor = nextCursor;
+  }
+  return { found, next: { anchor, after } };
 }
 
 export async function artifactCenterRoutes(
@@ -133,42 +241,22 @@ export async function artifactCenterRoutes(
     }
     const [feedback, ready] = await Promise.all([
       readFeedback(ctx, request, artifactId),
-      editorReachable(source.mediaType === DOCS_MEDIA_TYPE && source.state === 'uploaded' ? editorOrigin : undefined),
+      editorReachable(ctx, source.mediaType === DOCS_MEDIA_TYPE && source.state === 'uploaded' ? editorOrigin : undefined),
     ]);
     sendJson(res, 200, { artifact: toArtifact(ctx, request, source, ready), feedback });
     return;
   }
   if (ids.length) throw new HttpError(404, 'not found');
 
-  const page = await velaKeyJson<{ items: Array<{ artifact: ArtifactMetadata }>; nextCursor?: string }>(ctx.vela, {
-    path: '/v1/artifacts',
-    query: { source: 'agent', limit: 20, cursor: url.searchParams.get('cursor') ?? undefined },
-  });
-  if (!page.ok || !Array.isArray(page.data?.items)) throw new HttpError(502, 'Vela 产物暂不可用');
-
   const onlyEditable = url.searchParams.get('editable') === 'true';
-  const candidates = page.data.items.map((entry) => entry?.artifact).filter(
-    (item): item is ArtifactMetadata & { requestId: string } => Boolean(item?.requestId) &&
-      item.tenantId === tenantId && (!onlyEditable || item.mediaType === DOCS_MEDIA_TYPE),
-  );
-  const [requests, ready] = await Promise.all([
-    Promise.all([...new Set(candidates.map((item) => item.requestId))].map(async (id) => {
-      try {
-        const { request } = await ownedRequest(ctx, id);
-        return request.id === id && request.tenantId === tenantId ? request : null;
-      }
-      catch (error) {
-        if (error instanceof HttpError && error.status === 404) return null;
-        throw error;
-      }
-    })),
-    editorReachable(candidates.some((item) => item.mediaType === DOCS_MEDIA_TYPE) ? editorOrigin : undefined),
-  ]);
-  const byId = new Map(requests.flatMap((request) => request ? [[request.id, request]] : []));
-  const items = candidates.flatMap((item) => {
-    const request = byId.get(item.requestId);
-    return request?.producedArtifacts?.some((entry) => entry?.artifact?.id === item.id)
-      ? [toArtifact(ctx, request, item, ready)] : [];
+  const cursor = centerCursor(ctx.vela.key, ctx.ownerSubject, tenantId, onlyEditable);
+  const rawCursor = url.searchParams.get('cursor');
+  const { found, next } = await scanArtifacts(ctx, tenantId, onlyEditable,
+    rawCursor === null ? { anchor: null } : cursor.open(rawCursor));
+  const ready = await editorReachable(ctx, found.some(({ item }) =>
+    item.mediaType === DOCS_MEDIA_TYPE && item.state === 'uploaded') ? editorOrigin : undefined);
+  sendJson(res, 200, {
+    items: found.map(({ item, request }) => toArtifact(ctx, request, item, ready)),
+    nextCursor: next ? cursor.seal(next) : null,
   });
-  sendJson(res, 200, { items, nextCursor: page.data.nextCursor ?? null });
 }

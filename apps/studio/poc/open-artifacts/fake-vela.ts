@@ -13,7 +13,7 @@ const key = 'synthetic-tenant-key';
 export function fakeVela(zip: Buffer) {
   const artifacts = new Map<string, {
     id: string; tenantId: string; name: string; state: string; mediaType: string; digest: string;
-    size: number; uri: string; requestId: string; updatedAt: string;
+    size: number; uri: string; requestId: string; createdAt: string; updatedAt: string;
   }>();
   interface RequestRow {
     id: string; agentId: string; tenantId: string; aggregateId: string; requestId: string; prompt: string; promptPreview: string;
@@ -33,7 +33,8 @@ export function fakeVela(zip: Buffer) {
     } else {
       const id = randomUUID();
       const ref = { uri: `vela-artifact://artifacts/synthetic-tenant/${id}`, name: 'release-notes.zip', mediaType: DOCS_MEDIA_TYPE, digest: `sha256:${digest(zip)}`, size: zip.length };
-      const artifact = { id, tenantId: row.tenantId, requestId: row.id, updatedAt: row.createdAt, state: 'uploaded', ...ref };
+      const artifact = { id, tenantId: row.tenantId, requestId: row.id, createdAt: row.createdAt,
+        updatedAt: row.createdAt, state: 'uploaded', ...ref };
       artifacts.set(id, artifact);
       row.answer = { text: 'Published the synthetic release notes.' };
       row.producedArtifacts = [{ artifact, ref }];
@@ -79,7 +80,9 @@ export function fakeVela(zip: Buffer) {
       if (row) return sendJson(res, 200, { request: row });
     }
     if (path === '/v1/artifacts' && req.method === 'GET') {
-      const listed = [...artifacts.values()].reverse().filter((artifact) => artifact.state === 'uploaded');
+      const listed = [...artifacts.values()].filter((artifact) => artifact.state === 'uploaded').sort(
+        (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
+      );
       const start = Math.max(0, listed.findIndex((artifact) => artifact.id === url.searchParams.get('cursor')) + 1);
       const limit = Number(url.searchParams.get('limit')) || 20;
       const page = listed.slice(start, start + limit);
