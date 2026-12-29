@@ -1,7 +1,7 @@
 # Memory MCP Reference Sample
 
-A standalone, copyable Go service implementing the Memory MCP reference sample
-from `docs/reference-samples-memory-mcp.md` and `docs/reference-samples.md`
+A standalone Go service implementing the [Memory MCP design](docs/reference-samples-memory-mcp.md)
+and the [Vela reference samples overview](https://github.com/ai-hermes/vela/blob/main/docs/reference-samples.md)
 (§3–§5, Q21/Q22). It is an external MCP server that stores tenant/agent/aggregate
 scoped memory for Vela Actors.
 
@@ -196,7 +196,7 @@ Prerequisite: Go 1.22+.
 Terminal 1 — local-only fake OIDC issuer + control-plane binding lookup stub:
 
 ```sh
-cd samples/memory-mcp
+cd apps/memory-mcp
 go run ./cmd/dev-stub -listen 127.0.0.1:18081
 # prints the export lines and a /mint URL
 ```
@@ -204,7 +204,7 @@ go run ./cmd/dev-stub -listen 127.0.0.1:18081
 Terminal 2 — the service using the embedded store:
 
 ```sh
-cd samples/memory-mcp
+cd apps/memory-mcp
 export MEMORY_OIDC_ISSUER=http://127.0.0.1:18081
 export MEMORY_ALLOWED_ATESPACES=vela-runtime
 export MEMORY_CONTROL_PLANE_URL=http://127.0.0.1:18081
@@ -235,9 +235,10 @@ curl -s -X POST http://127.0.0.1:8080/mcp \
 ## Tests
 
 ```sh
-cd samples/memory-mcp
-go test ./...
+cd apps/memory-mcp
+gofmt -l . # expect no output
 go vet ./...
+go test -race -count=1 ./...
 ```
 
 Unit tests use only `httptest` local fake OIDC issuers and fake control-plane
@@ -255,17 +256,23 @@ Postgres store tests are skipped unless `MEMORY_TEST_DATABASE_URL` is set:
 
 ```sh
 export MEMORY_TEST_DATABASE_URL='postgres://vela:...@127.0.0.1:5432/memory_mcp_test?sslmode=disable'
-go test -count=1 -v -run TestPostgresStore ./internal/store
+go test -race -count=1 -v -run '^TestPostgresStore' ./internal/store
 ```
 
 They create schema `memory_mcp` (with migrations), exercise CRUD/idempotency/
 quota/TTL/forget/list/usage/purge/sweep and cross-scope isolation, and probe RLS
-directly when the connecting role is not a superuser (superusers bypass RLS by
-design; the probe is logged and skipped for them). Use a disposable database.
+directly. Use a disposable PostgreSQL 17 database owned by a login role with
+`NOSUPERUSER NOBYPASSRLS` to exercise the RLS probe.
 
 ## Deployment
 
 - `Dockerfile` builds a static binary into a distroless non-root image.
+- The [Memory MCP workflow](../../.github/workflows/memory-mcp.yml) builds the
+  image on pull requests and publishes `ghcr.io/ai-hermes/vela-apps/memory-mcp`
+  on `main` after tests pass. It publishes `main`, `latest`, and
+  `sha-<full commit>` tags and records the digest in the run summary. The
+  Kubernetes manifest uses `main`. Pin the tested digest for rollouts and give
+  the target environment pull access to the package.
 - `deploy/kubernetes.yaml` contains ServiceAccount, ConfigMap, Deployment,
   Service and NetworkPolicy. It intentionally contains **no Secret object**;
   create `memory-mcp-secrets` separately with keys `admin-token`,
@@ -295,8 +302,11 @@ the gateway injecting the Actor JWT unless direct clients present valid JWTs.
 
 ## Lab integration (real Actor + egress)
 
-Follow the runbook in `docs/reference-samples.md` §6 and the 5.4e lab e2e in
-`samples/e2e/` (`README.md`, `run-lab-e2e.sh`, `egress-rules.json`):
+Follow §6 of the [Vela reference samples overview](https://github.com/ai-hermes/vela/blob/main/docs/reference-samples.md)
+and the [Vela lab e2e runbook](https://github.com/ai-hermes/vela/tree/main/samples/e2e).
+From the Vela checkout, set `MEMORY_IMAGE` to the published digest or its lab
+mirror when running `samples/e2e/run-lab-e2e.sh`. Check that `memory-health`
+and `memory-fail-closed` both report `PASS`.
 
 1. Deploy this service and its Postgres (or start with `MEMORY_STORE_DRIVER=memory`
    for a smoke test), create the admin token secret, and verify `/healthz` and
@@ -321,12 +331,13 @@ Follow the runbook in `docs/reference-samples.md` §6 and the 5.4e lab e2e in
 
 ## Implemented spec sections
 
-- `docs/reference-samples.md`: §3 identity (Actor JWT + OIDC/JWKS + atespace
+- [Vela reference samples overview](https://github.com/ai-hermes/vela/blob/main/docs/reference-samples.md):
+  §3 identity (Actor JWT + OIDC/JWKS + atespace
   allowlist + control-plane binding lookup cache), §4 runtime bridge compatibility
   (placeholder header, `X-Vela-Aggregate`, strict JSON tool surface, MCP error
   results), §5 control-plane/egress contract consumption, Q21/Q22 decisions.
   No core runtime/control-plane code is changed here (5.4a/5.4b live elsewhere).
-- `docs/reference-samples-memory-mcp.md`: §2 components/endpoints, §3 scope
+- [Memory MCP design](docs/reference-samples-memory-mcp.md): §2 components/endpoints, §3 scope
   model, §4 tool surface + limits + TTL + untrusted wrapping + idempotency +
   error mapping, §5 admin usage/purge, §6 security (poisoning mitigations,
   isolation, identity, rate limit, structured audit/metrics), §7 lab acceptance

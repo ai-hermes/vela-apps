@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/auth"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/store"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/auth"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/store"
 )
 
 const maxAdminBody = 16 << 10

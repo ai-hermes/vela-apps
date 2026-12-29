@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/store"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/store"
 )
 
 func testScope() store.Scope {

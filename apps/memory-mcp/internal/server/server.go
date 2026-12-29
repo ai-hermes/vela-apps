@@ -9,12 +9,12 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/admin"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/auth"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/mcp"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/obs"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/ratelimit"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/store"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/admin"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/auth"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/mcp"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/obs"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/ratelimit"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/store"
 )
 
 // Deps are the root handler dependencies.

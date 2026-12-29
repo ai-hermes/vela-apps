@@ -14,12 +14,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/auth"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/config"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/obs"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/ratelimit"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/server"
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/store"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/auth"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/config"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/obs"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/ratelimit"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/server"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/store"
 )
 
 func parseLogLevel(raw string) slog.Level {

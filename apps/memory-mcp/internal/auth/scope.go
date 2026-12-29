@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/ai-hermes/vela/samples/memory-mcp/internal/store"
+	"github.com/ai-hermes/vela-apps/apps/memory-mcp/internal/store"
 )
 
 // ErrInvalidAggregate marks a missing/malformed X-Vela-Aggregate header for a

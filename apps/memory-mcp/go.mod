@@ -1,4 +1,4 @@
-module github.com/ai-hermes/vela/samples/memory-mcp
+module github.com/ai-hermes/vela-apps/apps/memory-mcp
 
 go 1.22.0
 
