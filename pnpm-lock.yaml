@@ -11,6 +11,9 @@ importers:
 
   apps/personal-agent:
     dependencies:
+      croner:
+        specifier: 11.2.0
+        version: 11.2.0
       jose:
         specifier: 6.3.1
         version: 6.3.1
@@ -190,6 +193,8 @@ importers:
       vite:
         specifier: 6.4.1
         version: 6.4.1(@types/node@24.10.0)(jiti@2.7.0)(lightningcss@1.30.2)
+
+  packages/feishu: {}
 
 packages:
 
@@ -1918,6 +1923,10 @@ packages:
   cookie@1.1.1:
     resolution: {integrity: sha512-ei8Aos7ja0weRpFzJnEA9UHJ/7XQmqglbRwnf2ATjcB9Wq874VKH9kfjjirM6UhU2/E5fFYadylyhFldcqSidQ==}
     engines: {node: '>=18'}
+
+  croner@11.2.0:
+    resolution: {integrity: sha512-+Aq6/3KuXdJLKVS7sjykUMyqgfIOogCJwcaqhB/6QU/toTrOnEWNhr5EPblhms5Wx+rlOr63N9m7al6lQR0NrQ==}
+    engines: {node: '>=18.0'}
 
   csstype@3.2.4:
     resolution: {integrity: sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ==}
@@ -4367,6 +4376,8 @@ snapshots:
   convert-source-map@2.0.0: {}
 
   cookie@1.1.1: {}
+
+  croner@11.2.0: {}
 
   csstype@3.2.4: {}
 

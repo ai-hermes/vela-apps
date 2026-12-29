@@ -14,6 +14,7 @@ from pathlib import Path
 from publisher import publish
 from s0 import LIMIT, Policy, Rejected, database, dispatch, ingest, json_load, load_ticket, read_candidate
 from services import GitHub, JsonAPI, Vela
+from worker import Worker
 
 
 class WebhookHandler(BaseHTTPRequestHandler):
@@ -93,6 +94,7 @@ def main():
     serve = commands.add_parser("serve")
     serve.add_argument("--port", type=int, default=8081)
     commands.add_parser("tickets")
+    commands.add_parser("worker", help="advance Tickets according to the configured automation mode")
     commands.add_parser("dispatch").add_argument("ticket")
     commands.add_parser("check-answer", help="verify the completed Vela answer without GitHub access").add_argument("ticket")
     commands.add_parser("publish").add_argument("ticket")
@@ -100,6 +102,8 @@ def main():
     reconcile.add_argument("ticket")
     reconcile.add_argument("--reset", action="store_true",
                            help="clear uncertain creation intent after investigating and confirming no request is in flight")
+    console = commands.add_parser("console", help="serve the local Ticket operations console")
+    console.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
 
     os.umask(0o077)
@@ -107,6 +111,13 @@ def main():
     config["requester_ids"] = frozenset(config["requester_ids"])
     policy = Policy(**config)
     db_path = args.db.resolve()
+    if args.command == "console":
+        from console import ConsoleServer
+
+        with ConsoleServer(args.port, db_path, policy, credential("S0_CONSOLE_TOKEN"), process_lock) as server:
+            print(f"Super Agent console: {server.origin}", flush=True)
+            server.serve_forever()
+        return
     if args.command == "serve":
         with WebhookServer(("127.0.0.1", args.port), db_path, policy,
                            credential("S0_WEBHOOK_SECRET").encode()) as server:
@@ -116,6 +127,17 @@ def main():
         with database(db_path) as db:
             rows = db.execute("SELECT id, assignment_id, pr_attempted, pr_number, pr_state FROM ticket ORDER BY rowid")
             print(json.dumps([dict(row) for row in rows]))
+        return
+    if args.command == "worker":
+        if policy.automation != "off":
+            vela_api = JsonAPI(policy.vela_url, credential("S0_VELA_TOKEN"))
+            github_api = None
+            if policy.automation == "full":
+                github_api = JsonAPI("https://api.github.com", credential("S0_GITHUB_TOKEN"), github=True)
+            try:
+                Worker(db_path, policy, vela_api, github_api, process_lock).run()
+            except KeyboardInterrupt:
+                pass
         return
 
     vela = None

@@ -174,6 +174,6 @@ test/                       # markdown / sse-parser / vela / cron / server（BFF
 
 生产代码只访问 Vela 控制面和 Studio BFF。未登录、空数据、网络错误分别显示对应状态。启动仅执行数据库迁移，不插入业务数据。测试数据仅位于 `test/fixtures/`，不会被前端或服务端入口导入。已经存在数据库中的示例记录不会自动删除，需要单独核对后清理。
 
-## Docs 编辑 PoC
+## Docs 编辑器
 
-使用合成数据在本机验证 OIDC 用户从产出卡片打开文档、保存选区评论并发回原会话。运行步骤、当前支持范围和上游限制见 [Open Artifacts Docs PoC](poc/open-artifacts/README.md)。
+OIDC 模式下可用 `STUDIO_DOCS_EDITOR=true` 启用 Markdown 和原生 Docs ZIP 编辑。`STUDIO_DOCS_POC=true` 仅在新开关未设置时兼容一个版本。Markdown 转换需要 `OPEN_ARTIFACTS_CHECKOUT` 指向固定版本。配置、运行步骤和上游限制见 [Open Artifacts Docs](poc/open-artifacts/README.md)。

@@ -57,13 +57,6 @@ def prepare_plan(github, repair):
             "content_digest": hashlib.sha256(text.encode()).hexdigest()}, text
 
 
-def record_pr(db, ticket_id, pr):
-    state = "merged" if pr.get("merged") is True else pr["state"]
-    with db:
-        db.execute("UPDATE ticket SET pr_number=?, pr_state=? WHERE id=?", (pr["number"], state, ticket_id))
-    return {"number": pr["number"], "state": state}
-
-
 def verify_ticket_pr(github, ticket, pr, marker):
     commit = ticket["commit_sha"]
     if not commit or not ticket["pr_attempted"] or not ticket["plan"]:
@@ -77,32 +70,45 @@ def verify_ticket_pr(github, ticket, pr, marker):
         github.verify_base_history(json_load(ticket["plan"])["base"], github.ref(github.mandate["base"]))
 
 
-def publication_result(db, ticket_id, mandate, pr):
-    result = record_pr(db, ticket_id, pr)
+def reply_marker(ticket_id):
+    return f"<!-- vela-s0:ticket={ticket_id} -->"
+
+
+def publication_result(db, ticket_id, mandate, pr, enqueue_reply):
+    state = "merged" if pr.get("merged") is True else pr["state"]
     repo_url = "https://github.com/" + mandate["repository"]
-    pr_url = f"{repo_url}/pull/{result['number']}"
-    return {**result, "pr_url": pr_url, "issue_url": f"{repo_url}/issues/{mandate['issue_number']}",
-            "issue_reply": f"Documentation link repair PR: {pr_url}"}
+    pr_url = f"{repo_url}/pull/{pr['number']}"
+    reply = f"Documentation link repair PR: {pr_url}"
+    with db:
+        db.execute("UPDATE ticket SET pr_number=?, pr_state=? WHERE id=?", (pr["number"], state, ticket_id))
+        if enqueue_reply:
+            db.execute("INSERT OR IGNORE INTO outbox(ticket_id, body) VALUES (?, ?)",
+                       (ticket_id, f"{reply}\n\n{reply_marker(ticket_id)}"))
+    return {"number": pr["number"], "state": state, "pr_url": pr_url,
+            "issue_url": f"{repo_url}/issues/{mandate['issue_number']}", "issue_reply": reply}
 
 
-def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False, reset=False):
+def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False, reset=False, enqueue_reply=False):
     """Called under the database's process lock, with a publisher-only credential."""
     ticket, mandate = load_ticket(db, ticket_id)
     policy_check(policy, mandate, ticket_id)
+    commit = ticket["commit_sha"]
+    candidate = None
+    if not reconcile_only and not commit and not ticket["pr_attempted"] and not ticket["pr_number"]:
+        candidate = read_candidate(vela, ticket, mandate)
     github = github_factory(mandate)
     github.check_repository()
     marker = f"<!-- vela-ticket:{ticket_id} -->"
     repair = mandate["repair"]
     title = "Repair documentation link in " + repair["path"]
     pr = github.pr(ticket["pr_number"]) if ticket["pr_number"] else github.find_pr()
-    commit = ticket["commit_sha"]
     if pr is not None:
         verify_ticket_pr(github, ticket, pr, marker)
         if not reconcile_only and pr["state"] == "open" and pr.get("title") != title:
             github.check_publisher(commit)
             pr = github.update_title(pr["number"], title)
             verify_ticket_pr(github, ticket, pr, marker)
-        return publication_result(db, ticket_id, mandate, pr)
+        return publication_result(db, ticket_id, mandate, pr, enqueue_reply)
     if ticket["pr_number"]:
         raise Rejected("recorded pull request could not be verified")
     if reconcile_only:
@@ -126,7 +132,8 @@ def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False
     if commit and plan is None:
         raise Rejected("ticket commit has no inspected plan")
     stale = plan is not None and github.ref(mandate["base"]) != plan["base"]
-    candidate = read_candidate(vela, ticket, mandate)
+    if candidate is None:
+        candidate = read_candidate(vela, ticket, mandate)
     if not commit or stale:
         replacement, text = prepare_plan(github, candidate)
         if plan is not None and not stale and replacement != plan:
@@ -162,7 +169,35 @@ def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False
         raise
     github.verify_pr(pr, commit, marker)
     github.verify_base_history(plan["base"], github.ref(mandate["base"]))
-    return publication_result(db, ticket_id, mandate, pr)
+    return publication_result(db, ticket_id, mandate, pr, enqueue_reply)
+
+
+def send_reply(db, policy, github_factory, ticket_id):
+    """Called under the same process lock as publication."""
+    ticket, mandate = load_ticket(db, ticket_id)
+    policy_check(policy, mandate, ticket_id)
+    effect = db.execute("SELECT * FROM outbox WHERE ticket_id=?", (ticket_id,)).fetchone()
+    github = github_factory(mandate)
+    github.check_repository()
+    pr = github.pr(ticket["pr_number"])
+    verify_ticket_pr(github, ticket, pr, f"<!-- vela-ticket:{ticket_id} -->")
+    body = effect["body"]
+    comment_id = github.find_reply(body, reply_marker(ticket_id))
+    if comment_id is None:
+        if effect["attempted"]:
+            raise Rejected("issue reply outcome is uncertain")
+        github.check_publisher(ticket["commit_sha"])
+        with db:
+            db.execute("UPDATE outbox SET attempted=1 WHERE ticket_id=?", (ticket_id,))
+        try:
+            comment_id = github.create_reply(body)
+        except UpstreamError as error:
+            if error.definitely_rejected:
+                with db:
+                    db.execute("UPDATE outbox SET attempted=0 WHERE ticket_id=?", (ticket_id,))
+            raise
+    with db:
+        db.execute("UPDATE outbox SET comment_id=? WHERE ticket_id=?", (comment_id, ticket_id))
 
 
 def clear_pr_attempt(db, ticket_id):

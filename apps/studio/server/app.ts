@@ -7,6 +7,7 @@ import type { StudioIdentity, StudioOidc } from './oidc.ts';
 import type { RouteContext } from './route-context.ts';
 import { scheduledRoutes } from './routes/scheduled.ts';
 import { artifactRoutes } from './routes/artifacts.ts';
+import { artifactCenterRoutes } from './routes/artifact-center.ts';
 import { skillRoutes } from './routes/skills.ts';
 import { templateRoutes } from './routes/templates.ts';
 import { velaV1Routes } from './routes/vela-v1.ts';
@@ -170,7 +171,11 @@ export function createApp(options: AppOptions) {
           await scheduledRoutes(ctx, req, res, url, rest);
           return;
         case 'artifacts':
-          await artifactRoutes(ctx, req, res, url, rest);
+          if (rest[0] === 'center') {
+            await artifactCenterRoutes({ ...ctx, vela: docsVela }, req, res, url, rest.slice(1), docsPoc);
+          } else {
+            await artifactRoutes(ctx, req, res, url, rest);
+          }
           return;
         case 'skills':
           await skillRoutes(ctx, req, res, url, rest);

@@ -3,7 +3,9 @@ import { createServer } from 'node:http';
 import { z } from 'zod';
 import { HttpError, json, parse, readJson, uuidPattern } from './http.js';
 import { createActorVerifier, createMemory } from './memory.js';
+import { callbackRoute, notificationRoutes } from './notifications.js';
 import { createOidc } from './oidc.js';
+import { scheduleRoutes } from './scheduler.js';
 import { createSessions } from './store.js';
 import { createVela } from './vela.js';
 
@@ -21,11 +23,16 @@ export function createApp(pool, options) {
   const vela = createVela(options);
   const memory = createMemory(pool, vela, createActorVerifier(options));
 
+  const schedules = scheduleRoutes(pool, options, sessions);
+  const notifications = notificationRoutes(pool, options);
+  const callback = callbackRoute(pool, options, vela);
+
   return createServer(async (req, res) => {
     try {
       const url = new URL(req.url, options.publicUrl);
       const { pathname } = url;
       const method = req.method;
+      if (await callback(req, res, url)) return;
       if (method === 'GET' && pathname === '/healthz') return json(res, 200, { status: 'ok' });
       if (pathname === '/mcp') return await memory(req, res);
       if (method === 'GET' && pathname === '/auth/callback' && req.headers['sec-fetch-mode'] === 'navigate' &&
@@ -46,6 +53,9 @@ export function createApp(pool, options) {
         oidc.assertWrite(req, user);
         if (url.search) throw new HttpError(400, 'unexpected query parameters');
       }
+
+      if (await schedules(req, res, url, user, oidc.assertWrite)) return;
+      if (await notifications(req, res, url, user, assertEmpty)) return;
 
       if (method === 'POST' && pathname === '/api/sessions/current') {
         await assertEmpty(req);

@@ -20,7 +20,7 @@ Open the configured `PERSONAL_PUBLIC_URL` to sign in and use your current conver
 
 ## Browser API
 
-Start at `GET /auth/login`. After the signed OIDC callback, `GET /auth/session` returns a CSRF token. Browser requests use the app's HTTP-only session cookie, and `POST` requests also send `X-CSRF-Token`. `POST /auth/logout` revokes the app session. JSON bodies use `Content-Type: application/json`.
+Start at `GET /auth/login`. After the signed OIDC callback, `GET /auth/session` returns a CSRF token. Browser requests use the app's HTTP-only session cookie, and write requests also send `X-CSRF-Token`. `POST /auth/logout` revokes the app session. JSON bodies use `Content-Type: application/json`.
 
 | Method and path | Behavior |
 | --- | --- |
@@ -36,6 +36,34 @@ The app generates the aggregate ID and commits ownership before any upstream sub
 Rotation returns `409` while a submission reservation is active, when Vela reports queued or admitted requests, or when another submission starts during the Vela check. Retry with the same aggregate ID after those requests settle. The Vela check runs outside PostgreSQL transactions. Concurrent rotations of that aggregate yield one replacement and a `409` for the others. After rotation, the owner can read the old request history. The retired aggregate rejects new submissions and Actor memory calls. Requests addressed to another user's aggregate return `404`.
 
 Each attempt has a 75-second deadline and a 90-second database lease. If the app crashes or loses its response from Vela, retry with the same UUID and prompt while the aggregate is current. A crash may require waiting for the lease to expire. PostgreSQL stores the prompt hash and the app reuses the same aggregate-prefixed Vela idempotency key, so Vela can return the original request even if it accepted the first call before the failure. The app relies on client retries and Vela's idempotency contract. If rotation has happened, check the retired aggregate's history for an accepted request. P0 exposes explicit rotation. Automatic cadence, retention and account deletion are open policy decisions.
+
+### Schedules
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/schedules` | List the signed-in user's schedules. |
+| `POST /api/schedules` | Create a schedule with `{cron, timezone, prompt, enabled?}`. `enabled` defaults to `true`. |
+| `PATCH /api/schedules/:id` | Change any of `cron`, `timezone`, `prompt`, or `enabled`. |
+| `DELETE /api/schedules/:id` | Delete the schedule and stop producing future runs. |
+
+Use a five-field cron expression (minute, hour, day of month, month, day of week) and an IANA timezone such as `Asia/Kolkata`. Fixed-time jobs in a DST gap run at the first valid time later that day, if one exists. Fixed-time jobs in a repeated hour run at the first occurrence. Interval jobs skip the gap and can run in both occurrences of a repeated hour. Each run has a UTC slot.
+
+After downtime, each enabled schedule submits only its latest due slot. The run stores the first skipped slot in `skipped_from`; all cron occurrences from that instant up to the selected slot are skipped. Disabling or deleting a schedule stops future materialization. Editing its calendar or re-enabling it starts from the time of the edit. Already materialized runs keep their pinned prompt, aggregate, request ID and callback URL. A run pinned to a retired aggregate is marked `session_rotated` if Vela history has no accepted request with its key.
+
+Set `PERSONAL_VELA_CALLBACK_SECRET` to start the scheduler on each replica. Register `${PERSONAL_PUBLIC_URL}/api/vela/callback` as an enabled HTTPS endpoint for the configured Vela tenant and Agent. Use the same secret in Vela and on every replica and subscribe to `request.completed` and `request.failed`. The callback URL is pinned at materialization, so keep that URL registered until its pending runs finish. Without the secret, schedule management is available and background dispatch is paused.
+
+### Notifications
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/notifications?limit=&cursor=` | List the signed-in user's scheduled request results, newest first. Both parameters are optional. |
+| `POST /api/notifications/:id/read` | Mark an owned notification read and return it. Repeated calls preserve `readAt`. |
+
+The callback receiver follows [Vela's callback contract](https://github.com/ai-hermes/vela/blob/main/docs/callbacks.md). It verifies the HMAC over the timestamp and raw bytes with a five-minute clock tolerance, then reconciles the matching scheduled request with the Vela detail endpoint. Nonterminal waiting events are acknowledged. A waiting delivery can record the terminal result if the request has already settled. Delivery receipts and notifications commit together, and each Vela request produces at most one notification. The result is Vela's `answer` or `failure` from request detail.
+
+The list returns `{ notifications, nextCursor }` in descending `(createdAt, id)` order. The default page size is 50 and `limit` accepts integers from 1 to 100. Pass `nextCursor` unchanged as `cursor` for the next page. A `null` cursor signals the end. New results appear on a fresh first page. Expired results can disappear between pages.
+
+The app prunes read and unread notifications 90 days after creation and delivery receipts 90 days after the later of receipt and event occurrence. Existing receipts without a timestamp get 90 days from migration. Cleanup runs at startup and every minute in bounded batches across replicas, including when callback dispatch is paused. Signed request callbacks whose `occurredAt` is at least 90 days old are acknowledged without reconciliation, including manual redrives. The run retains a record that its terminal notification was created, so a different delivery cannot recreate a pruned result.
 
 ### Ownership schema
 
@@ -68,4 +96,4 @@ From the workspace root run `pnpm install --frozen-lockfile` and `pnpm --filter 
 
 To repeat browser acceptance, build the UI and run `node apps/personal-agent/web/browser-fixture.js` with `PERSONAL_TEST_DATABASE_URL` set to a fresh disposable local database as above. Open the printed loopback URL, approve the test login, and send a prompt. The double transitions through queued and running before returning a Markdown answer. Send a second prompt to exercise history pagination, then rotate once both requests settle, select the retired session in History, load older requests, and sign out. Prompts containing `failure` produce a terminal failure. The exact prompts `Rate limit` and `Conflict` return 429 and 409, respectively.
 
-Live Vela and Substrate verification is still outstanding. In a lab, submit requests for two OIDC users, verify distinct dedicated Actors, and write and recall separate preferences through the runtime MCP bridge. Suspend and wake an Actor, then restart its Actor or runtime and verify recall again. Rotate and verify the new Actor can recall only its owner's memory. Confirm the old Actor's memory calls fail and the owner can still read its history. This also exercises gateway JWT injection and certificate trust. P1 scheduling, P2 Feishu, and P3 delegated GitHub OAuth are subsequent work.
+Live Vela and Substrate verification is still outstanding. In a lab, submit requests for two OIDC users, verify distinct dedicated Actors, and write and recall separate preferences through the runtime MCP bridge. Suspend and wake an Actor, then restart its Actor or runtime and verify recall again. Rotate and verify the new Actor can recall only its owner's memory. Confirm the old Actor's memory calls fail and the owner can still read its history. This also exercises gateway JWT injection and certificate trust. Local Vela doubles verify the submitted callback URL and signed delivery. Live callback registration and delivery remain unverified. P2 Feishu and P3 delegated GitHub OAuth are subsequent work.

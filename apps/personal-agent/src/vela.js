@@ -1,5 +1,32 @@
 import { aggregatePattern, HttpError, uuidPattern } from './http.js';
 
+export class VelaError extends HttpError {
+  constructor(status, message, code, retryable = false) {
+    super(status, message);
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+async function rejection(response) {
+  const { status } = response;
+  if (status === 400) {
+    const body = await response.json().catch(() => null);
+    if (body?.error === 'callback endpoint not registered') {
+      return new VelaError(400, body.error, 'callback_endpoint_not_registered');
+    }
+    return new VelaError(400, 'invalid Vela request', 'vela_http_400');
+  }
+  await response.body?.cancel().catch(() => {});
+  if (status === 404) return new VelaError(404, 'Vela resource not found', 'vela_http_404');
+  if (status === 409) return new VelaError(409, 'Vela request conflict', 'request_conflict');
+  if (status === 429) return new VelaError(429, 'Vela request rate limit or quota exceeded', 'vela_http_429', true);
+  if (status >= 400 && status < 500) {
+    return new VelaError(status, 'Vela rejected the request', `vela_http_${status}`, status === 408);
+  }
+  return new VelaError(503, 'Vela unavailable', `vela_http_${status}`, status >= 500);
+}
+
 export function createVela({ velaUrl, tenantKey, adminToken, tenantId, agentId }) {
   const agent = `/v1/agents/${agentId}`;
   async function call(path, { credential = tenantKey, timeout = 5000, body, deadline = Infinity } = {}) {
@@ -8,29 +35,29 @@ export function createVela({ velaUrl, tenantKey, adminToken, tenantId, agentId }
       if (body) headers['Content-Type'] = 'application/json';
       const payload = body && JSON.stringify(body);
       const remaining = Math.floor(Math.min(timeout, deadline - performance.now()));
-      if (remaining <= 0) throw new HttpError(503, 'Vela submission deadline exceeded');
+      if (remaining <= 0) throw new VelaError(503, 'Vela deadline exceeded', 'vela_timeout', true);
       const response = await fetch(new URL(path, velaUrl), {
         method: body ? 'POST' : 'GET', headers, body: payload,
-        redirect: 'error', signal: AbortSignal.timeout(remaining),
+        redirect: 'manual', signal: AbortSignal.timeout(remaining),
       });
-      if (!response.ok) {
-        await response.body?.cancel();
-        if (response.status === 404) throw new HttpError(404, 'Vela resource not found');
-        if (response.status === 409) throw new HttpError(409, 'Vela request conflict');
-        if (response.status === 429) throw new HttpError(429, 'Vela request rate limit or quota exceeded');
-        throw new HttpError(503, 'Vela unavailable');
-      }
+      if (!response.ok) throw await rejection(response);
       return await response.json();
     } catch (error) {
-      if (error instanceof HttpError) throw error;
-      throw new HttpError(503, 'Vela unavailable');
+      if (error instanceof VelaError) throw error;
+      const code = error.name === 'TimeoutError' ? 'vela_timeout' :
+        error instanceof SyntaxError ? 'vela_invalid_response' : 'vela_network';
+      throw new VelaError(503, 'Vela unavailable', code, true);
     }
   }
 
-  function validateRequest(request, aggregateId = request?.aggregateId) {
-    if (request?.tenantId !== tenantId || request.agentId !== agentId ||
-        typeof aggregateId !== 'string' || !aggregatePattern.test(aggregateId) || request.aggregateId !== aggregateId ||
-        typeof request.id !== 'string' || !uuidPattern.test(request.id)) {
+  function matchesRequest(request, aggregateId = request?.aggregateId) {
+    return request?.tenantId === tenantId && request.agentId === agentId &&
+      typeof aggregateId === 'string' && aggregatePattern.test(aggregateId) && request.aggregateId === aggregateId &&
+      typeof request.id === 'string' && uuidPattern.test(request.id);
+  }
+
+  function validateRequest(request, aggregateId) {
+    if (!matchesRequest(request, aggregateId)) {
       throw new HttpError(404, 'request not found');
     }
   }
@@ -38,15 +65,16 @@ export function createVela({ velaUrl, tenantKey, adminToken, tenantId, agentId }
   return {
     async assertDedicated(deadline) {
       const result = await call(agent, { deadline });
-      if (result.agent?.id !== agentId || result.agent.tenantId !== tenantId ||
+      if (result?.agent?.id !== agentId || result.agent.tenantId !== tenantId ||
           result.agent.isolationPolicy !== 'dedicated' || result.agent.enabled !== true) {
-        throw new HttpError(503, 'configured Vela agent must be enabled and dedicated');
+        throw new VelaError(503, 'configured Vela agent must be enabled and dedicated', 'vela_agent_not_dedicated');
       }
     },
     async submit(body, deadline) {
       const result = await call(`${agent}/requests`, { body, timeout: 70_000, deadline });
-      validateRequest(result.request, body.aggregateId);
-      if (result.request.requestId !== body.requestId) throw new HttpError(503, 'unexpected Vela response');
+      if (!matchesRequest(result?.request, body.aggregateId) || result.request.requestId !== body.requestId) {
+        throw new VelaError(503, 'unexpected Vela response', 'vela_invalid_response', true);
+      }
       return result;
     },
     async hasActiveRequests(aggregateId) {
@@ -62,11 +90,13 @@ export function createVela({ velaUrl, tenantKey, adminToken, tenantId, agentId }
       }
       return false;
     },
-    async list(aggregateId, cursor) {
+    async list(aggregateId, cursor, deadline) {
       const query = new URLSearchParams({ aggregateId });
       if (cursor) query.set('cursor', cursor);
-      const result = await call(`${agent}/requests?${query}`);
-      for (const item of result.items) validateRequest(item, aggregateId);
+      const result = await call(`${agent}/requests?${query}`, { deadline });
+      if (!Array.isArray(result?.items) || result.items.some((item) => !matchesRequest(item, aggregateId))) {
+        throw new VelaError(503, 'unexpected Vela request list', 'vela_invalid_response', true);
+      }
       return result;
     },
     async request(id) {

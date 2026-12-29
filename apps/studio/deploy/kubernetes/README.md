@@ -12,8 +12,10 @@ Files:
 | File | Purpose |
 | --- | --- |
 | `studio.yaml` | Namespace, PostgreSQL, Studio BFF, Services, NetworkPolicies, and the two ConfigMaps (`studio-config`, `studio-bundle`). |
-| `studio-secrets.example.yaml` | Template for Secret `studio-secrets` (`pg-password`, `vela-tenant-key`, optional `STUDIO_OIDC_CLIENT_SECRET`). Documentation only — never commit real values. |
+| `studio-secrets.example.yaml` | Template for Secret `studio-secrets` (`pg-password`, `vela-tenant-key`, optional `STUDIO_OIDC_CLIENT_SECRET` and `STUDIO_DOCS_SECRET`). Documentation only. |
 | `studio-bundle.example.yaml` | Optional third-party bundle overlay (OIDC/Dex, control-plane address, tenant). Same ConfigMap name as the `{}` placeholder in `studio.yaml`. |
+| `studio-editor.yaml` | Optional Open Artifacts PVC, Deployment, Service and bridge NetworkPolicies. The example starts at zero replicas. |
+| `studio-ingress.example.yaml` | Example Studio, editor and per-artifact HTTPS routes and permission for the Ingress controller to reach Studio. |
 
 The default targets the [Vela control-plane deployment](https://github.com/ai-hermes/vela/tree/main/control-plane/deploy/kubernetes) and its `control-plane:8080` Service in `vela-control-plane`. To use another Vela endpoint, set `VELA_CONTROL_URL` in `studio-config` and allow the endpoint through `allow-studio-egress`. The browser continues to use the Studio origin.
 
@@ -129,7 +131,7 @@ be baked into the image.
 - **ConfigMap vs Secret.** ConfigMaps for non-secret values (issuer URL, client
   id, allowed emails/groups, public URL, control-plane address, tenant id,
   auth mode). Secret `studio-secrets` for anything sensitive (`pg-password`,
-  `vela-tenant-key`, `STUDIO_OIDC_CLIENT_SECRET`); reference it with
+  `vela-tenant-key`, `STUDIO_OIDC_CLIENT_SECRET`, `STUDIO_DOCS_SECRET`); reference it with
   `secretKeyRef`.
 - **Change without rebuilding the image.** Edit/apply the ConfigMap then
   `rollout restart deployment/studio` (mounted ConfigMaps are refreshed
@@ -140,6 +142,120 @@ be baked into the image.
     --from-file=studio.config.json=./studio.config.json --dry-run=client -o yaml \
     | kubectl --context kind-substrate apply -f -
   ```
+
+## Open Artifacts editor
+
+The image builds the upstream Node host at `v0.38.0` and checks out commit
+`09681343eb3d8c4e5b17ce5836486336690f7bd6`. It loads the existing
+[Studio Docs PoC plugin](../../poc/open-artifacts/host-plugin.mjs). The Studio
+workflow builds the editor image without publishing it. From the repository
+root, run:
+
+```sh
+docker build -f apps/studio/editor/Dockerfile -t studio-editor:v0.38.0 .
+```
+
+For a disposable kind cluster, load the image with `kind load docker-image
+studio-editor:v0.38.0 --name <cluster>`. Otherwise publish to your registry
+and set the editor `image` to its digest. Apply `studio.yaml` before the editor
+manifest so the namespace, Studio Service and default-deny policy exist.
+
+### Activation depends on [#14](https://github.com/ai-hermes/vela-apps/issues/14)
+
+Keep the example at zero editor replicas until the Studio image and its
+packaged PoC plugin support the HTTPS and Service origins below.
+
+- Stock `STUDIO_DOCS_POC=true` requires OIDC, `HOST=127.0.0.1`, a Studio
+  `http://127.0.0.1:<port>` origin matching the BFF listener, and a distinct
+  `http://localhost:<port>` editor origin. Setting it in `studio.yaml` with
+  the HTTPS example and `HOST=0.0.0.0` prevents Studio from starting.
+- The packaged plugin rejects the manifest's public HTTPS `studioOrigin`
+  during startup, so scaling to one causes the editor pod to crash-loop.
+  The plugin uses `studioOrigin` for the launch form's `Origin` check,
+  browser return links, and `POST /api/studio/docs-editor-access`. The
+  editor policy excludes DNS egress and permits egress only to Studio pods,
+  which blocks a callback through the public Ingress hostname. #14 must
+  provide a separate callback URL using the Studio Service ClusterIP on
+  port 80, while preserving the public HTTPS origin for browser traffic.
+  Update the endpoint if the Service is recreated with a different IP.
+- Studio currently uses `STUDIO_DOCS_EDITOR_ORIGIN` for both the browser
+  launch and BFF ZIP import/export. #14 must keep the public HTTPS origin
+  for launches and let the BFF send ZIP traffic to
+  `http://studio-editor.vela-studio.svc.cluster.local:4900` with the editor's
+  public host identity and origin. The upstream host validates the request
+  host and origin even on the cluster network.
+
+The current [#14 implementation in PR #32](https://github.com/ai-hermes/vela-apps/pull/32)
+is unmerged. It adds HTTPS origin validation and still uses those same
+origins for editor callbacks and BFF ZIP requests. Activation requires both
+internal URLs to be configurable independently of the browser origins.
+
+Once those contracts are available, update the bundle and `OA_PLUGINS` with
+the configuration names supplied by #14, set up OIDC and its egress, and
+set the editor replica count to one. Create `STUDIO_DOCS_SECRET` in
+`studio-secrets` with `openssl rand -hex 32`. Both workloads read that key
+individually. Create `studio-editor-signing` with a separate
+`OA_SIGNING_KEYS` value (generate with `openssl rand -hex 32`). Keep both
+Secrets in the deployment's secret store. Restart both workloads together
+after changing the shared secret. The editor pod receives the bridge and
+editor signing keys only.
+
+Use a CNI that enforces NetworkPolicy. Match `ingressClassName`, the
+controller namespace and pod labels in the two example manifests to your
+pod-network Ingress controller. The editor policy allows TCP ingress from
+that controller and Studio BFF, and egress to the Studio BFF only. The plugin
+selects the callback path because NetworkPolicy filters peers and ports.
+The base DNS policy excludes the editor. If the controller has default-deny
+egress in its own namespace, allow its connections to both Services there.
+
+Keep kind/minikube acceptance open until a disposable cluster with an
+enforcing CNI passes the HTTPS launch, edit and ZIP round-trip through the
+example routes. Verify that the editor callback and BFF ZIP requests reach
+their internal Services, the Ingress controller reaches the permitted pods,
+and the policies block traffic from unrelated pods and editor egress to
+DNS and the Ingress controller.
+
+### Domains and TLS
+
+| Role | Example | Ingress TLS Secret |
+| --- | --- | --- |
+| Studio SPA, API and OIDC callback | `studio.example.com` | `studio-tls` |
+| Editor app and Docs launch | `editor.example.net` | `studio-editor-tls` |
+| Per-artifact content | `*.content.example.org` | `studio-editor-content-tls` |
+
+Set DNS for the two app names and the wildcard to the Ingress address.
+`OA_CONTENT_ORIGIN` uses `{id}` for the wildcard label. Use a separate
+registrable domain for content, such as `example.org` here. Putting
+`*.content.editor.example.net` under the editor app's domain would leave
+content same-site with the editor. Cross-site isolation keeps artifact pages
+away from the editor session cookie. Leave `OA_CONTENT_SAME_SITE` unset.
+See the [PoC isolation notes](../../poc/open-artifacts/README.md#integration-and-boundaries)
+and [upstream hosting guide](https://github.com/openartifactsai/open-artifacts/blob/v0.38.0/docs/hosting.md#one-domain-for-both).
+
+Provision the three TLS Secrets in `vela-studio`. The content certificate
+must cover `*.content.example.org` exactly (for example, obtain it via ACME
+DNS-01). Configure the Ingress to preserve the requested host, overwrite
+`X-Forwarded-Host` and `X-Forwarded-Proto` with trusted values, and forward
+WebSocket upgrades. Set the Ingress request size limit high enough for the
+approved upload size if the controller imposes one. Use HTTPS for all
+three routes and register the public Studio `/api/auth/oidc/callback` URI.
+
+### Back up and upgrade
+
+All editor writes go to the PVC at `/var/lib/open-artifacts` (`OA_DATA_DIR`),
+including the SQLite catalog and saved artifact files. Keep a single writer.
+Scale the editor to zero before taking a volume snapshot or copying the
+volume so the catalog and files describe the same point in time. Back up the
+Studio database and signing configuration separately. Restore them with the
+matching editor data into a disposable environment and verify an existing
+document and saved comment before relying on the backup.
+
+For an upgrade, verify the new tag's exact commit and rebuild. On a restored
+disposable copy, recheck `auth.authenticate` (service identity and scoped
+user grants), `authz.role` (per-document access and revocation), and ZIP
+import/export (Docs, saved edits and comment anchors). Run steps 1 and 2 of
+the [PoC walkthrough](../../poc/open-artifacts/README.md#run-locally) against
+synthetic data before rolling out the new digest.
 
 ## Production notes
 

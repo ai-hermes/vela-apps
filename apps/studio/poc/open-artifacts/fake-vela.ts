@@ -5,13 +5,17 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { digest } from '../../server/docs-archive.ts';
 import { readJson, sendJson } from '../../server/http.ts';
-import { DOCS_MEDIA_TYPE } from '../../shared/docs-poc.ts';
+import { DOCS_MEDIA_TYPE, MARKDOWN_MEDIA_TYPE } from '../../shared/docs-poc.ts';
 
 const agent = { id: 'synthetic-agent', name: 'Synthetic Docs', enabled: true, isDefault: true };
 const key = 'synthetic-tenant-key';
 
-export function fakeVela(zip: Buffer) {
-  const artifacts = new Map<string, { id: string; tenantId: string; name: string; state: string; mediaType: string; digest: string; size: number; uri: string }>();
+export function fakeVela(bytes: Buffer, mediaType = DOCS_MEDIA_TYPE) {
+  const artifacts = new Map<string, {
+    id: string; tenantId: string; name: string; state: string; mediaType: string; digest: string;
+    size: number; uri: string; requestId: string; createdAt: string; updatedAt: string;
+  }>();
+  const contents = new Map<string, Buffer>();
   interface RequestRow {
     id: string; agentId: string; tenantId: string; aggregateId: string; requestId: string; prompt: string; promptPreview: string;
     status: string; createdAt: string; answer?: { text: string }; producedArtifacts?: Array<{ artifact: unknown; ref: unknown }>;
@@ -20,7 +24,8 @@ export function fakeVela(zip: Buffer) {
   const feedbackBodies: unknown[] = [];
   let loseNextFeedbackReply = false;
 
-  function submit(aggregateId: string, requestId: string, prompt: string): RequestRow {
+  function submit(aggregateId: string, requestId: string, prompt: string,
+    publication = { bytes, mediaType }): RequestRow {
     const row: RequestRow = {
       id: randomUUID(), agentId: agent.id, tenantId: 'synthetic-tenant', aggregateId, requestId, prompt,
       promptPreview: prompt.slice(0, 200), status: 'completed', createdAt: new Date().toISOString(),
@@ -29,9 +34,13 @@ export function fakeVela(zip: Buffer) {
       row.answer = { text: 'Synthetic candidate: clarify the milestone and list the next step.' };
     } else {
       const id = randomUUID();
-      const ref = { uri: `vela-artifact://artifacts/synthetic-tenant/${id}`, name: 'release-notes.zip', mediaType: DOCS_MEDIA_TYPE, digest: `sha256:${digest(zip)}`, size: zip.length };
-      const artifact = { id, tenantId: row.tenantId, state: 'uploaded', ...ref };
+      const ref = { uri: `vela-artifact://artifacts/synthetic-tenant/${id}`,
+        name: publication.mediaType === DOCS_MEDIA_TYPE ? 'release-notes.zip' : 'release-notes.md',
+        mediaType: publication.mediaType, digest: `sha256:${digest(publication.bytes)}`, size: publication.bytes.length };
+      const artifact = { id, tenantId: row.tenantId, requestId: row.id, createdAt: row.createdAt,
+        updatedAt: row.createdAt, state: 'uploaded', ...ref };
       artifacts.set(id, artifact);
+      contents.set(id, publication.bytes);
       row.answer = { text: 'Published the synthetic release notes.' };
       row.producedArtifacts = [{ artifact, ref }];
     }
@@ -46,8 +55,8 @@ export function fakeVela(zip: Buffer) {
     if (path.startsWith('/v1/artifacts/download/')) {
       const artifact = artifacts.get(path.split('/').at(-1)!);
       if (!artifact || artifact.state !== 'uploaded') return sendJson(res, 410, { error: 'expired' });
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="release-notes.zip"' });
-      return res.end(zip);
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="${artifact.name}"` });
+      return res.end(contents.get(artifact.id));
     }
     if (req.headers.authorization !== `Bearer ${key}`) return sendJson(res, 401, { error: 'unauthorized' });
     if (path === '/v1/agents') return sendJson(res, 200, { agents: [agent] });
@@ -75,6 +84,18 @@ export function fakeVela(zip: Buffer) {
       }
       if (row) return sendJson(res, 200, { request: row });
     }
+    if (path === '/v1/artifacts' && req.method === 'GET') {
+      const listed = [...artifacts.values()].filter((artifact) => artifact.state === 'uploaded').sort(
+        (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
+      );
+      const start = Math.max(0, listed.findIndex((artifact) => artifact.id === url.searchParams.get('cursor')) + 1);
+      const limit = Number(url.searchParams.get('limit')) || 20;
+      const page = listed.slice(start, start + limit);
+      return sendJson(res, 200, {
+        items: page.map((artifact) => ({ artifact })),
+        nextCursor: start + page.length < listed.length ? page.at(-1)?.id : null,
+      });
+    }
     const id = /^\/v1\/artifacts\/([a-z0-9-]+)(\/download-url)?$/.exec(path);
     const artifact = id && artifacts.get(id[1]!);
     if (artifact) {
@@ -88,7 +109,7 @@ export function fakeVela(zip: Buffer) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const zip = await readFile(process.argv[2]!);
-  const { server } = fakeVela(zip);
+  const filename = process.argv[2]!;
+  const { server } = fakeVela(await readFile(filename), filename.endsWith('.zip') ? DOCS_MEDIA_TYPE : MARKDOWN_MEDIA_TYPE);
   server.listen(8808, '127.0.0.1', () => console.log('Synthetic Vela listening on http://127.0.0.1:8808'));
 }

@@ -30,7 +30,13 @@ interface VelaRequestDetail {
     aggregateId: string;
     agentId: string;
     status: string;
-    producedArtifacts?: Array<{ artifact: { id: string; tenantId?: string; state: string; mediaType?: string; digest?: string; expiresAt?: string }; ref: { uri: string } }>;
+    producedArtifacts?: Array<{
+      artifact: {
+        id: string; tenantId?: string; state: string; mediaType?: string; digest?: string;
+        expiresAt?: string; name?: string; size?: number; updatedAt?: string;
+      };
+      ref: { uri: string };
+    }>;
     [key: string]: unknown;
   };
 }
@@ -130,7 +136,7 @@ function sortableTimestamp(t: string): string | null {
  * Vela 列表固定按 `created_at DESC, id DESC` 排序。返回 true 当且仅当 `item` 严格排在
  * `marker` 之后（更旧），也就是续传时不再需要跳过的位置。
  */
-function strictlyOlder(item: RequestKeyset, marker: RequestKeyset): boolean {
+export function strictlyOlder(item: RequestKeyset, marker: RequestKeyset): boolean {
   const itemTs = sortableTimestamp(item.t);
   const markerTs = sortableTimestamp(marker.t);
   if (itemTs !== null && markerTs !== null) {
