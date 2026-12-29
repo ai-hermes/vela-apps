@@ -130,3 +130,59 @@ ALTER TABLE personal_agent.schedule_runs
   ADD COLUMN IF NOT EXISTS last_dispatch_error text;
 CREATE INDEX IF NOT EXISTS schedule_runs_pending
   ON personal_agent.schedule_runs (tenant_id, agent_id, available_at, request_id) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS personal_agent.callback_receipts (
+  tenant_id text NOT NULL,
+  agent_id uuid NOT NULL,
+  delivery_id uuid NOT NULL,
+  PRIMARY KEY (tenant_id, agent_id, delivery_id)
+);
+
+CREATE TABLE IF NOT EXISTS personal_agent.notifications (
+  id uuid PRIMARY KEY,
+  owner uuid NOT NULL REFERENCES personal_agent.users (id),
+  schedule_id uuid NOT NULL,
+  vela_request_id uuid NOT NULL,
+  status text NOT NULL CHECK (status IN ('completed', 'failed')),
+  result jsonb,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  read_at timestamptz,
+  UNIQUE (owner, vela_request_id)
+);
+CREATE INDEX IF NOT EXISTS notifications_owner_created
+  ON personal_agent.notifications (owner, created_at DESC, id DESC);
+ALTER TABLE personal_agent.notifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE personal_agent.notifications FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS notification_owner ON personal_agent.notifications;
+CREATE POLICY notification_owner ON personal_agent.notifications
+  USING (owner::text = current_setting('personal_agent.schedule_owner', true));
+
+-- Preserve pre-retention notifications in the run ledger before allowing pruning.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute
+    WHERE attrelid = 'personal_agent.schedule_runs'::regclass AND attname = 'notification_recorded' AND NOT attisdropped) THEN
+    ALTER TABLE personal_agent.schedule_runs ADD COLUMN notification_recorded boolean NOT NULL DEFAULT false;
+    ALTER TABLE personal_agent.notifications NO FORCE ROW LEVEL SECURITY;
+    UPDATE personal_agent.schedule_runs r SET notification_recorded = true
+      FROM personal_agent.notifications n, personal_agent.aggregates a
+      WHERE (a.tenant_id, a.agent_id, a.aggregate_id) = (r.tenant_id, r.agent_id, r.aggregate_id)
+        AND (n.owner, n.vela_request_id) = (a.user_id, r.vela_id);
+    ALTER TABLE personal_agent.notifications FORCE ROW LEVEL SECURITY;
+  END IF;
+END $$;
+
+ALTER TABLE personal_agent.callback_receipts
+  ADD COLUMN IF NOT EXISTS expires_at timestamptz NOT NULL DEFAULT (statement_timestamp() + interval '2160 hours');
+CREATE INDEX IF NOT EXISTS callback_receipts_expiry
+  ON personal_agent.callback_receipts (expires_at, tenant_id, agent_id, delivery_id);
+CREATE INDEX IF NOT EXISTS notifications_expiry ON personal_agent.notifications (created_at, id);
+
+DROP POLICY IF EXISTS notification_retention_select ON personal_agent.notifications;
+CREATE POLICY notification_retention_select ON personal_agent.notifications FOR SELECT
+  USING (current_setting('personal_agent.notification_cleanup', true) = 'on'
+    AND created_at <= now() - interval '2160 hours');
+DROP POLICY IF EXISTS notification_retention_delete ON personal_agent.notifications;
+CREATE POLICY notification_retention_delete ON personal_agent.notifications FOR DELETE
+  USING (current_setting('personal_agent.notification_cleanup', true) = 'on'
+    AND created_at <= now() - interval '2160 hours');

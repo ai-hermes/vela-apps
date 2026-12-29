@@ -212,3 +212,34 @@ async function findAccepted(vela, aggregateId, requestId) {
     cursor = result.nextCursor;
   } while (cursor);
 }
+
+export function startScheduler(scheduler) {
+  const stopScan = poll(scheduler.scan);
+  const stopDispatch = poll(scheduler.dispatch);
+  return () => Promise.all([stopScan(), stopDispatch()]);
+}
+
+function poll(runOne) {
+  let timer;
+  let running;
+  let stopped = false;
+  function tick() {
+    running = (async () => {
+      try {
+        for (let i = 0; !stopped && i < 25; i++) {
+          if (!await runOne()) break;
+        }
+      } catch (error) {
+        console.error('personal-agent scheduler failed', error.code ?? error.name);
+      } finally {
+        if (!stopped) timer = setTimeout(tick, 5000).unref();
+      }
+    })();
+  }
+  tick();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await running;
+  };
+}
