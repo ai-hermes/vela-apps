@@ -16,13 +16,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     name: Memory MCP (gofmt, vet, race, PostgreSQL)
     runs-on: ubuntu-latest
+    outputs:
+      release_version: ${{ steps.version.outputs.release_version }}
     defaults:
       run:
         working-directory: apps/memory-mcp
@@ -42,6 +44,29 @@ jobs:
       MEMORY_TEST_DATABASE_URL: postgresql://memory_mcp:local-memory-only@127.0.0.1:55443/memory_mcp_test
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check image version
+        id: version
+        env:
+          PREVIOUS_COMMIT: ${{ github.event.before }}
+          RELEASE_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: |
+          version=$(cat VERSION)
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            printf 'Invalid release version in VERSION: %s\n' "$version" >&2
+            exit 1
+          fi
+          if ! grep -Fxq "          image: ghcr.io/ai-hermes/vela-apps/memory-mcp:$version" deploy/kubernetes.yaml; then
+            printf 'Kubernetes image tag must match VERSION (%s)\n' "$version" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_PUSH" == 'true' ]]; then
+            changed=$(git diff --name-only "$PREVIOUS_COMMIT" "$GITHUB_SHA" -- VERSION)
+            if [[ -n "$changed" ]]; then
+              printf 'release_version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23.x'
@@ -69,6 +94,9 @@ jobs:
     name: Memory MCP OCI image
     runs-on: ubuntu-latest
     needs: test
+    concurrency:
+      group: ${{ needs.test.outputs.release_version && format('memory-mcp-ghcr-version-{0}', needs.test.outputs.release_version) || format('memory-mcp-image-run-{0}', github.run_id) }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -90,10 +118,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
-          tags: |
-            type=sha,format=long
-            type=ref,event=branch
-            type=raw,value=latest,enable={{is_default_branch}}
+          tags: type=sha,format=long
       - name: Build Memory MCP image
         id: build
         uses: docker/build-push-action@v6
@@ -104,6 +129,33 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=memory-mcp
           cache-to: type=gha,mode=max,scope=memory-mcp
+      - name: Publish version tag once
+        if: env.PUBLISH == 'true' && needs.test.outputs.release_version != ''
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ needs.test.outputs.release_version }}
+        run: |
+          release_ref="$IMAGE:$VERSION"
+          manifest_format='{{json .Manifest}}'
+          if manifest=$(docker buildx imagetools inspect --format "$manifest_format" "$release_ref" 2>&1); then
+            existing_digest=$(jq -er '.digest' <<< "$manifest")
+            printf 'Retained existing release `%s` at `%s@%s`.\n' \
+              "$release_ref" "$IMAGE" "$existing_digest" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Only a missing tag permits promotion. The SHA build has already pushed to this repository.
+          if [[ "$manifest" != "ERROR: $release_ref: not found" ]]; then
+            printf '%s\n' "$manifest" >&2
+            exit 1
+          fi
+          docker buildx imagetools create --prefer-index=false --tag "$release_ref" "$IMAGE@$DIGEST"
+          published_digest=$(docker buildx imagetools inspect --format "$manifest_format" "$release_ref" | jq -er '.digest')
+          if [[ "$published_digest" != "$DIGEST" ]]; then
+            printf 'Version %s resolves to %s, expected %s\n' "$VERSION" "$published_digest" "$DIGEST" >&2
+            exit 1
+          fi
+          printf 'Published `%s` at `%s@%s`.\n' \
+            "$release_ref" "$IMAGE" "$published_digest" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Record published image digest
         if: env.PUBLISH == 'true'
         env:

@@ -268,11 +268,17 @@ directly. Use a disposable PostgreSQL 17 database owned by a login role with
 
 - `Dockerfile` builds a static binary into a distroless non-root image.
 - The [Memory MCP workflow](../../.github/workflows/memory-mcp.yml) builds the
-  image on pull requests and publishes `ghcr.io/ai-hermes/vela-apps/memory-mcp`
-  on `main` after tests pass. It publishes `main`, `latest`, and
-  `sha-<full commit>` tags and records the digest in the run summary. The
-  Kubernetes manifest uses `main`. Pin the tested digest for rollouts and give
-  the target environment pull access to the package.
+  image on pull requests. After tests pass on `main`, it pushes a
+  `sha-<full commit>` build to `ghcr.io/ai-hermes/vela-apps/memory-mcp`. A push
+  to `main` that adds or changes [`VERSION`](VERSION) also publishes that build
+  under the version tag. CI serializes publication for the same version and
+  retains an existing version tag. To release a new version, update both
+  `VERSION` and the image tag in `deploy/kubernetes.yaml`. If publication fails,
+  rerun the Actions run for the push that changed `VERSION`.
+- The Kubernetes manifest uses `ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.0`.
+  Wait for the first `main` build to publish it, grant the target environment
+  pull access, and check that the tag resolves to the release digest in the
+  workflow summary. Use that digest for rollouts and lab evidence.
 - `deploy/kubernetes.yaml` contains ServiceAccount, ConfigMap, Deployment,
   Service and NetworkPolicy. It intentionally contains **no Secret object**;
   create `memory-mcp-secrets` separately with keys `admin-token`,
@@ -304,9 +310,9 @@ the gateway injecting the Actor JWT unless direct clients present valid JWTs.
 
 Follow §6 of the [Vela reference samples overview](https://github.com/ai-hermes/vela/blob/main/docs/reference-samples.md)
 and the [Vela lab e2e runbook](https://github.com/ai-hermes/vela/tree/main/samples/e2e).
-From the Vela checkout, set `MEMORY_IMAGE` to the published digest or its lab
-mirror when running `samples/e2e/run-lab-e2e.sh`. Check that `memory-health`
-and `memory-fail-closed` both report `PASS`.
+From the Vela checkout, set `MEMORY_IMAGE` to the verified release digest or its
+lab mirror when running `samples/e2e/run-lab-e2e.sh`. Record that digest and
+check that `memory-health` and `memory-fail-closed` both report `PASS`.
 
 1. Deploy this service and its Postgres (or start with `MEMORY_STORE_DRIVER=memory`
    for a smoke test), create the admin token secret, and verify `/healthz` and
