@@ -1,4 +1,4 @@
-# Personal Agent P0
+# Personal Agent
 
 This server gives each OIDC account one current Vela aggregate and keeps the same user's memory available after aggregate rotation. It uses the Vela tenant Request API and adapts the Vela memory sample's Actor identity flow and MCP tool shapes. Its PostgreSQL schema and all ownership decisions live in this app.
 
@@ -6,6 +6,7 @@ This server gives each OIDC account one current Vela aggregate and keeps the sam
 
 ```sh
 pnpm install --frozen-lockfile
+pnpm --filter vela-personal-agent build
 cd apps/personal-agent
 cp .env.example .env
 node --env-file=.env src/index.js
@@ -14,6 +15,8 @@ node --env-file=.env src/index.js
 Start at the workspace root and fill in `.env` before starting the app. Use Node.js 24.10 or later and a PostgreSQL database owned by an app role with `NOSUPERUSER NOBYPASSRLS`, as in the local tests. The app installs its schema on startup. Keep the same database across replicas and restarts. `PERSONAL_DATABASE_POOL_MAX` defaults to 10 connections per process. Size it against the database's connection budget across all replicas. Configure the OIDC provider for confidential authorization-code login with PKCE S256, `client_secret_post`, and the exact redirect URI `${PERSONAL_PUBLIC_URL}/auth/callback`. Set `PERSONAL_OIDC_ISSUER` to the issuer string advertised in discovery and restrict access to the OIDC client to the intended accounts. Vela tenant and Agent selection come from server configuration. The app keys users by verified issuer and subject within that deployment.
 
 Serve the browser routes over HTTPS with the configured public origin. The app uses an HTTP listener behind the TLS endpoint. Keep DB credentials, the Vela tenant key, and the Vela admin lookup token in server secrets. The admin lookup uses Vela's existing admin bearer credential. The browser API uses only the tenant key when talking to Vela. Use a trusted HTTPS control-plane endpoint or the explicit HTTP loopback option for local development. For private CAs, configure Node's trust store on the app host.
+
+Open the configured `PERSONAL_PUBLIC_URL` to sign in and use your current conversation. Rotate from the conversation page and open History to browse read-only requests by session. If submission fails with an uncertain outcome, use **Retry submission** to resend the same prompt and request ID. The app serves the built files from `web/dist` on the same origin as its browser API. Rebuild after changing frontend sources.
 
 ## Browser API
 
@@ -81,6 +84,16 @@ The [tenant and admin API contract](https://github.com/ai-hermes/vela/blob/18cc0
 
 ## Test
 
+From the workspace root, check the web build and routing with:
+
+```sh
+pnpm --filter vela-personal-agent typecheck
+pnpm --filter vela-personal-agent build
+pnpm --filter vela-personal-agent test:web
+```
+
 From the workspace root run `pnpm install --frozen-lockfile` and `pnpm --filter vela-personal-agent test`. The test starts a disposable PostgreSQL 17 Docker container on an ephemeral local port. To use an existing PostgreSQL instance, set `PERSONAL_TEST_DATABASE_URL` to an empty disposable database owned by a non-superuser role without `BYPASSRLS`. The tests run real app processes against PostgreSQL and HTTP doubles for Vela and the OIDC/JWKS endpoints. They cover signed login, same-tenant isolation, first-use races, login and memory during stalled Vela submissions, admission limits across replicas, process crashes and idempotent recovery, rotation rollback and races, read-only history, and memory through rotation and app restart. Vela binding doubles exercise suspension, wake and Actor replacement.
+
+To repeat browser acceptance, build the UI and run `node apps/personal-agent/web/browser-fixture.js` with `PERSONAL_TEST_DATABASE_URL` set to a fresh disposable local database as above. Open the printed loopback URL, approve the test login, and send a prompt. The double transitions through queued and running before returning a Markdown answer. Send a second prompt to exercise history pagination, then rotate once both requests settle, select the retired session in History, load older requests, and sign out. Prompts containing `failure` produce a terminal failure. The exact prompts `Rate limit` and `Conflict` return 429 and 409, respectively.
 
 Live Vela and Substrate verification is still outstanding. In a lab, submit requests for two OIDC users, verify distinct dedicated Actors, and write and recall separate preferences through the runtime MCP bridge. Suspend and wake an Actor, then restart its Actor or runtime and verify recall again. Rotate and verify the new Actor can recall only its owner's memory. Confirm the old Actor's memory calls fail and the owner can still read its history. This also exercises gateway JWT injection and certificate trust. Local Vela doubles verify the submitted callback URL and signed delivery. Live callback registration and delivery remain unverified. P2 Feishu and P3 delegated GitHub OAuth are subsequent work.

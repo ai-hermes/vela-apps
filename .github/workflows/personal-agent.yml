@@ -51,6 +51,9 @@ jobs:
           node-version: '24'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter vela-personal-agent typecheck
+      - run: pnpm --filter vela-personal-agent build
+      - run: pnpm --filter vela-personal-agent test:web
       - name: Create unprivileged test database
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
