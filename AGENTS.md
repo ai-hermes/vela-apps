@@ -5,6 +5,7 @@
 | `apps/studio/` | TypeScript, React, Vite, Node BFF, PostgreSQL | `.github/workflows/studio.yml` |
 | `apps/super-agent/` | Python 3.11+, standard library, SQLite | `.github/workflows/super-agent.yml` |
 | `apps/personal-agent/` | Node 24, PostgreSQL with row-level security | `.github/workflows/personal-agent.yml` |
+| `apps/memory-mcp/` | Go 1.22+, PostgreSQL with row-level security | `.github/workflows/memory-mcp.yml` |
 
 The workflows are the source of truth for CI commands and path filters. Studio and Personal Agent also run when the root package manifest, workspace configuration, or lockfile changes. Super Agent has its own Python matrix.
 
@@ -50,6 +51,10 @@ The test runner starts PostgreSQL 17 with Docker on a random local port and crea
 ```
 
 Run with Python 3.11 or newer and Git installed. CI tests both Python 3.11 and 3.14. No Node dependencies or external database are needed.
+
+### Memory MCP
+
+Use Go 1.23 to match CI. From `apps/memory-mcp`, run `gofmt -l .` (expect no output), `go vet ./...`, and `go test -race -count=1 ./...`. To include the PostgreSQL tests, set `MEMORY_TEST_DATABASE_URL` to a disposable PostgreSQL 17 database owned by a login role with `NOSUPERUSER NOBYPASSRLS` so the tests exercise row-level security. See [Memory MCP tests](apps/memory-mcp/README.md#postgresql-tests).
 
 ## Changes and pull requests
 
