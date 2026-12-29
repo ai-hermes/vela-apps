@@ -82,6 +82,33 @@ Studio needs (agents, submit, request list/detail/events, cancel, input, tools) 
 never acts as an arbitrary `/v1/*` proxy; API-key login and control-plane
 administrator endpoints are unavailable.
 
+## Kubernetes deployment
+
+`dex.yaml` in this directory deploys Dex into `vela-studio` (ConfigMap, non-root
+Deployment, Service, NetworkPolicy) with the lab/dev defaults documented at the
+top of the manifest: a loopback issuer (`http://127.0.0.1:5556/dex`) for
+port-forward based labs, a static password DB with the two test users
+(alice@example.com / bob@example.com), and a static client `vela-studio` whose
+secret is injected from Secret `dex-secrets` (key `client-secret`):
+
+```bash
+kubectl --context kind-substrate create namespace vela-studio \
+  --dry-run=client -o yaml | kubectl --context kind-substrate apply -f -
+kubectl --context kind-substrate -n vela-studio create secret generic dex-secrets \
+  --from-literal=client-secret="$(openssl rand -hex 32)" \
+  --dry-run=client -o yaml | kubectl --context kind-substrate apply -f -
+kubectl --context kind-substrate apply -f dex.yaml
+kubectl --context kind-substrate -n vela-studio rollout status deployment/dex
+```
+
+Give Studio the same client id and secret and point `STUDIO_OIDC_ISSUER` at the
+dex issuer (loopback issuer + loopback `STUDIO_PUBLIC_URL` need
+`STUDIO_OIDC_ALLOW_HTTP_LOOPBACK=true`). The lab reaches Dex through
+`kubectl port-forward -n vela-studio svc/dex 5556:5556`.
+
+The lab cluster redeploy flow (`vela-cluster-redeploy`) deploys Dex from this
+manifest automatically so a rebuilt cluster always ships with Dex.
+
 ## Two-user smoke verification
 
 After deploying, log in as two different admitted users (separate browser profiles)
