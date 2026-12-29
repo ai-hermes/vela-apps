@@ -11,7 +11,10 @@ const agent = { id: 'synthetic-agent', name: 'Synthetic Docs', enabled: true, is
 const key = 'synthetic-tenant-key';
 
 export function fakeVela(bytes: Buffer, mediaType = DOCS_MEDIA_TYPE) {
-  const artifacts = new Map<string, { id: string; tenantId: string; name: string; state: string; mediaType: string; digest: string; size: number; uri: string }>();
+  const artifacts = new Map<string, {
+    id: string; tenantId: string; name: string; state: string; mediaType: string; digest: string;
+    size: number; uri: string; requestId: string; createdAt: string; updatedAt: string;
+  }>();
   const contents = new Map<string, Buffer>();
   interface RequestRow {
     id: string; agentId: string; tenantId: string; aggregateId: string; requestId: string; prompt: string; promptPreview: string;
@@ -34,7 +37,8 @@ export function fakeVela(bytes: Buffer, mediaType = DOCS_MEDIA_TYPE) {
       const ref = { uri: `vela-artifact://artifacts/synthetic-tenant/${id}`,
         name: publication.mediaType === DOCS_MEDIA_TYPE ? 'release-notes.zip' : 'release-notes.md',
         mediaType: publication.mediaType, digest: `sha256:${digest(publication.bytes)}`, size: publication.bytes.length };
-      const artifact = { id, tenantId: row.tenantId, state: 'uploaded', ...ref };
+      const artifact = { id, tenantId: row.tenantId, requestId: row.id, createdAt: row.createdAt,
+        updatedAt: row.createdAt, state: 'uploaded', ...ref };
       artifacts.set(id, artifact);
       contents.set(id, publication.bytes);
       row.answer = { text: 'Published the synthetic release notes.' };
@@ -79,6 +83,18 @@ export function fakeVela(bytes: Buffer, mediaType = DOCS_MEDIA_TYPE) {
         return res.end(`event: request\ndata: ${JSON.stringify(row)}\n\n`);
       }
       if (row) return sendJson(res, 200, { request: row });
+    }
+    if (path === '/v1/artifacts' && req.method === 'GET') {
+      const listed = [...artifacts.values()].filter((artifact) => artifact.state === 'uploaded').sort(
+        (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
+      );
+      const start = Math.max(0, listed.findIndex((artifact) => artifact.id === url.searchParams.get('cursor')) + 1);
+      const limit = Number(url.searchParams.get('limit')) || 20;
+      const page = listed.slice(start, start + limit);
+      return sendJson(res, 200, {
+        items: page.map((artifact) => ({ artifact })),
+        nextCursor: start + page.length < listed.length ? page.at(-1)?.id : null,
+      });
     }
     const id = /^\/v1\/artifacts\/([a-z0-9-]+)(\/download-url)?$/.exec(path);
     const artifact = id && artifacts.get(id[1]!);
