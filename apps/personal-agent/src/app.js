@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { z } from 'zod';
+import { watchApprovals } from './approvals.js';
 import { feishuRoute } from './feishu.js';
 import { HttpError, json, parse, readJson, uuidPattern } from './http.js';
 import { createActorVerifier, createMemory } from './memory.js';
@@ -29,7 +30,7 @@ export function createApp(pool, options) {
   const notifications = notificationRoutes(pool, options);
   const memories = memoryRoutes(pool, options);
   const callback = callbackRoute(pool, options, vela);
-  const feishu = feishuRoute(pool, options);
+  const feishu = feishuRoute(pool, options, vela);
 
   return createServer(async (req, res) => {
     try {
@@ -90,6 +91,7 @@ export function createApp(pool, options) {
             await vela.assertDedicated(deadline);
             return vela.submit({ aggregateId, requestId: `${aggregateId}:${requestId}`, prompt: input.prompt }, deadline);
           });
+          await watchApprovals(pool, options, result.request);
           return json(res, 202, result);
         }
       }

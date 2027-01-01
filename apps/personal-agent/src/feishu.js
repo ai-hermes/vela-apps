@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createFeishuClient, createFeishuWebhook, FeishuWebhookError, parseTextMessage } from '../../../packages/feishu/index.js';
 import { HttpError, json } from './http.js';
+import { decide, sendApprovals, toolApprovals, waiting } from './approvals.js';
 import { findAccepted, scheduleTransaction, withOwner } from './scheduler.js';
 import { VelaError } from './vela.js';
 
@@ -35,9 +36,11 @@ export function configureFeishu(env, request = fetch) {
   return { appId, encryptKey, verificationToken, bySubject, byOpenId, client };
 }
 
-export function feishuRoute(pool, { feishu, tenantId, agentId, issuerId }) {
+export function feishuRoute(pool, options, vela) {
+  const { feishu, tenantId, agentId, issuerId } = options;
   return async (req, res, url) => {
     if (!feishu || req.method !== 'POST' || url.pathname !== '/api/feishu/events') return false;
+    const deadline = performance.now() + 2400;
     const chunks = [];
     let size = 0;
     for await (const chunk of req.iterator({ destroyOnReturn: false })) {
@@ -63,6 +66,7 @@ export function feishuRoute(pool, { feishu, tenantId, agentId, issuerId }) {
         throw error;
       });
       if (event.kind === 'challenge') return event.response;
+      if (event.kind === 'approval') return decide(db, options, vela, event, deadline);
       const message = parseTextMessage(event);
       if (!message || message.chatType !== 'p2p' || event.event.sender?.sender_type !== 'user') return;
       const { openId, messageId, text } = message;
@@ -101,7 +105,7 @@ export function deliveryWorker(pool, options, sessions, vela) {
         await pool.query("UPDATE personal_agent.feishu_jobs SET available_at = now() + interval '5 seconds' WHERE id = $1", [job.id]);
         return true;
       }
-      await feishu.client.sendText({ receiveIdType: 'open_id', receiveId: job.open_id, uuid: job.id, text });
+      if (!job.watched_request) await feishu.client.sendText({ receiveIdType: 'open_id', receiveId: job.open_id, uuid: job.id, text });
     }
     await pool.query('UPDATE personal_agent.feishu_jobs SET available_at = NULL, prompt = NULL WHERE id = $1', [job.id]);
     return true;
@@ -121,7 +125,13 @@ export function deliveryWorker(pool, options, sessions, vela) {
     try {
       const request = await resolveRequest(job);
       if (!request) notice = 'Session rotated before submission. Please resend your message.';
-      else if (request.status === 'waiting' || (request.waiting && ['queued', 'admitted'].includes(request.status))) {
+      else if (waiting(request)) {
+        const inputs = toolApprovals(request);
+        if (inputs.length) {
+          await sendApprovals(pool, feishu.client, job, request, inputs);
+          return;
+        }
+        if (job.watched_request) return;
         notice = 'This request needs your input in Personal Agent.';
       } else return render(request.status, request.answer);
     } catch (error) {
@@ -135,7 +145,7 @@ export function deliveryWorker(pool, options, sessions, vela) {
 
   async function resolveRequest(job) {
     const { aggregate_id: aggregateId, id, prompt } = job;
-    const requestId = `${aggregateId}:${id}`;
+    const requestId = job.watched_request ?? `${aggregateId}:${id}`;
     let velaId = job.vela_id;
     if (!velaId) {
       try {

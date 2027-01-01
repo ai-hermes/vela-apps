@@ -1,0 +1,75 @@
+import { randomUUID } from 'node:crypto';
+import { createApprovalCard } from '../../../packages/feishu/index.js';
+import { HttpError, uuidPattern } from './http.js';
+
+export async function watchApprovals(db, { feishu, tenantId, agentId, issuerId }, request) {
+  if (!feishu || ['completed', 'failed'].includes(request.status)) return;
+  const { rows: [owner] } = await db.query(`SELECT u.id, u.subject FROM personal_agent.users u
+    JOIN personal_agent.aggregates a ON a.user_id = u.id
+    WHERE u.tenant_id = $1 AND u.agent_id = $2 AND u.issuer = $3 AND a.aggregate_id = $4`,
+  [tenantId, agentId, issuerId, request.aggregateId]);
+  const openId = feishu.bySubject.get(owner?.subject);
+  if (!openId) return;
+  await db.query(`INSERT INTO personal_agent.feishu_jobs
+    (id, app_id, open_id, owner, aggregate_id, vela_id, watched_request)
+    VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
+  [randomUUID(), feishu.appId, openId, owner.id, request.aggregateId, request.id, request.requestId]);
+}
+
+export function waiting(request) {
+  return request.status === 'waiting' || (request.waiting && ['queued', 'admitted'].includes(request.status));
+}
+
+export function toolApprovals(request) {
+  if (!waiting(request)) return [];
+  return (request.pendingInputs ?? []).filter(input => input.kind === 'tool_approval' &&
+    typeof input.id === 'string' && input.id);
+}
+
+function expired(input) {
+  return [input.deadlineAt, input.expiresAt].some(value => value != null &&
+    !((typeof value === 'number' ? value : Date.parse(value)) > Date.now()));
+}
+
+export async function sendApprovals(pool, client, job, request, inputs) {
+  for (const input of inputs) {
+    if (expired(input)) continue;
+    const key = [request.id, input.id];
+    await pool.query(`INSERT INTO personal_agent.feishu_approvals (id, job_id, vela_id, target)
+      VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, [randomUUID(), job.id, ...key]);
+    const { rows: [card] } = await pool.query(`SELECT id FROM personal_agent.feishu_approvals
+      WHERE vela_id = $1 AND target = $2 AND job_id = $3 AND NOT sent AND decision IS NULL`, [...key, job.id]);
+    if (!card) continue;
+    const text = ['工具审批', input.name, input.summary].filter(Boolean).join('\n').slice(0, 2000).toWellFormed();
+    await client.sendCard({ receiveIdType: 'open_id', receiveId: job.open_id, uuid: card.id,
+      card: createApprovalCard({ businessId: card.id, text }) });
+    await pool.query('UPDATE personal_agent.feishu_approvals SET sent = true WHERE id = $1', [card.id]);
+  }
+}
+
+export async function decide(db, options, vela, event, deadline) {
+  const { feishu, tenantId, agentId, issuerId } = options;
+  const subject = feishu.byOpenId.get(event.openId);
+  if (!subject || !uuidPattern.test(event.businessId)) throw new HttpError(403, 'invalid approval');
+  // Serialize different events (including opposite decisions) for the same wait.
+  const { rows: [card] } = await db.query(`SELECT c.*, j.aggregate_id, j.watched_request
+    FROM personal_agent.feishu_approvals c
+    JOIN personal_agent.feishu_jobs j ON j.id = c.job_id AND j.vela_id = c.vela_id
+    JOIN personal_agent.users u ON u.id = j.owner
+    JOIN personal_agent.aggregates a ON a.user_id = u.id AND a.aggregate_id = j.aggregate_id
+    WHERE c.id = $1 AND j.app_id = $2 AND j.open_id = $3 AND u.subject = $4
+      AND u.tenant_id = $5 AND u.agent_id = $6 AND u.issuer = $7 FOR UPDATE OF c`,
+  [event.businessId, feishu.appId, event.openId, subject, tenantId, agentId, issuerId]);
+  if (!card) throw new HttpError(403, 'invalid approval');
+  if (card.decision) return { toast: { type: 'info', content: '该审批已提交' } };
+  const { request } = await vela.request(card.vela_id, deadline);
+  const input = toolApprovals(request).find(item => item.id === card.target);
+  if (request.aggregateId !== card.aggregate_id ||
+      request.requestId !== (card.watched_request ?? `${card.aggregate_id}:${card.job_id}`) ||
+      !input || expired(input)) throw new HttpError(409, 'approval expired');
+  // The same key also covers a lost response or rollback after Vela accepted the input.
+  await vela.input(card.vela_id, { idempotencyKey: card.id, target: card.target,
+    kind: event.decision, payload: {} }, deadline);
+  await db.query('UPDATE personal_agent.feishu_approvals SET decision = $2 WHERE id = $1', [card.id, event.decision]);
+  return { toast: { type: 'success', content: '已提交审批决定' } };
+}

@@ -1,6 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { aggregatePattern, HttpError, json, parse, readJson, uuidPattern } from './http.js';
+import { watchApprovals } from './approvals.js';
 import { pageParams } from './page.js';
 import { scheduleTransaction, withOwner } from './scheduler.js';
 
@@ -106,7 +107,8 @@ export function callbackRoute(pool, { tenantId, agentId, callbackSecret, feishu,
           AND NOT r.notification_recorded
           AND (a.tenant_id, a.agent_id, a.aggregate_id) = (r.tenant_id, r.agent_id, r.aggregate_id)
         RETURNING r.schedule_id, a.user_id`, [tenantId, agentId, runId, aggregateId, velaId, terminal]);
-      if (!run || !terminal) return;
+      if (!run) return;
+      if (!terminal) return watchApprovals(db, { feishu, tenantId, agentId, issuerId }, detail);
       await db.query("SELECT set_config('personal_agent.schedule_owner', $1, true)", [run.user_id]);
       const result = detail.status === 'completed' ? detail.answer : detail.failure;
       const inserted = await db.query(`INSERT INTO personal_agent.notifications (id, owner, schedule_id, vela_request_id, status, result)

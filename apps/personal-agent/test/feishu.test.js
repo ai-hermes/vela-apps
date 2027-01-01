@@ -3,7 +3,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { VelaError } from '../src/vela.js';
+import { createVela, VelaError } from '../src/vela.js';
 import { Pool } from 'pg';
 import { configureFeishu, deliveryWorker, feishuRoute } from '../src/feishu.js';
 import { callbackPath, callbackRoute } from '../src/notifications.js';
@@ -44,7 +44,9 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
     },
     async request(id) { return { request: requests.get(id) }; },
   };
-  const incoming = feishuRoute(pool, options);
+  const inputs = [];
+  vela.input = async (id, body) => inputs.push({ id, body });
+  const incoming = feishuRoute(pool, options, vela);
   const callback = callbackRoute(pool, options, vela);
   const work = deliveryWorker(pool, options, sessions, vela);
   const server = createServer(async (req, res) => {
@@ -63,6 +65,9 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
     const body = JSON.stringify({ schema: '2.0', header: { app_id: app, event_type: 'im.message.receive_v1', event_id: event },
       event: { sender: { sender_type: 'user', sender_id: { open_id: sender } },
         message: { message_id: id, message_type: 'text', chat_type: type, content: '{"text":"hi"}' } } });
+    return postEvent(body, tamper);
+  }
+  async function postEvent(body, tamper) {
     return (await fetch(base + '/api/feishu/events', { method: 'POST', body: tamper ? body + ' ' : body, headers: {
       'X-Lark-Request-Timestamp': stamp, 'X-Lark-Request-Nonce': 'nonce',
       'X-Lark-Signature': createHash('sha256').update(stamp + 'noncekey' + body).digest('hex'),
@@ -144,6 +149,70 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
     }
   });
 
+  await t.test('signed tool cards authorize the current owner and serialize clicks per pending input', async () => {
+    const id = randomUUID();
+    await dm({ event: id, id });
+    await work();
+    const request = [...requests.values()].at(-1);
+    const pending = { kind: 'tool_approval', id: 'pi_1', name: 'reply', summary: 'Reply to #123',
+      deadlineAt: new Date(Date.now() + 60000).toISOString() };
+    Object.assign(request, { status: 'admitted', waiting: true, pendingInputs: [
+      pending, { ...pending, id: 'pi_2' }, { ...pending, id: 'pi_3' }, { ...pending, kind: 'budget', id: 'other' },
+    ] });
+    async function poll() {
+      await pool.query('UPDATE personal_agent.feishu_jobs SET available_at = now() WHERE vela_id = $1', [request.id]);
+      assert.equal(await work(), true);
+    }
+    const before = sends.length;
+    offline = true;
+    await assert.rejects(poll(), /Feishu API/);
+    offline = false;
+    await poll();
+    await poll();
+    assert.equal(sends.length, before + 4);
+    assert.deepEqual(sends[before], sends[before + 1]);
+    const cards = sends.slice(before + 1).map(message => {
+      assert.equal(message.receive_id, 'ou_a');
+      assert.equal(message.msg_type, 'interactive');
+      const [label, approve, reject] = JSON.parse(message.content).body.elements;
+      assert.match(label.text.content, /Reply to #123/);
+      return [approve, reject].map(button => button.behaviors[0].value);
+    });
+    const click = (value, openId = 'ou_a', tamper = false, eventId = randomUUID()) => postEvent(JSON.stringify({
+      schema: '2.0', header: { event_id: eventId, app_id: appId, event_type: 'card.action.trigger' },
+      event: { operator: { open_id: openId }, action: { tag: 'button', value } },
+    }), tamper);
+    const [[approve, reject], [stale], [, deny]] = cards;
+    assert.equal(await click(approve, 'ou_a', true), 401);
+    feishu.byOpenId.set('ou_b', 'bob');
+    assert.equal(await click(approve, 'ou_b'), 403);
+    feishu.byOpenId.set('ou_a', 'bob');
+    assert.equal(await click(reject), 403);
+    feishu.byOpenId.set('ou_a', user.subject);
+    request.pendingInputs[1].expiresAt = new Date(Date.now() - 1000).toISOString();
+    assert.equal(await click(stale), 409);
+    delete request.pendingInputs[1].expiresAt;
+    request.pendingInputs[1].deadlineAt = new Date(0).toISOString();
+    assert.equal(await click(stale), 409);
+    request.pendingInputs.splice(1, 1);
+    assert.equal(await click(stale), 409);
+    assert.deepEqual(inputs, []);
+    const eventId = randomUUID();
+    assert.deepEqual(await Promise.all([click(approve), click(approve), click(approve, 'ou_a', false, eventId)]),
+      [200, 200, 200]);
+    assert.equal(await click(approve, 'ou_a', false, eventId), 200);
+    assert.equal(await click(reject), 200);
+    assert.equal(await click(deny), 200);
+    assert.deepEqual(inputs, [
+      { id: request.id, body: { idempotencyKey: approve.business_id, target: 'pi_1', kind: 'approve', payload: {} } },
+      { id: request.id, body: { idempotencyKey: deny.business_id, target: 'pi_3', kind: 'reject', payload: {} } },
+    ]);
+    request.status = 'completed';
+    await poll();
+    assert.equal(JSON.parse(sends.at(-1).content).text, 'hello');
+    assert.deepEqual(await pendingJobs(), []);
+  });
+
   await t.test('waiting directs the owner to Personal Agent and stops polling', async () => {
     for (const state of [{ status: 'waiting' }, { status: 'admitted', waiting: true }]) {
       await dm({ event: state.status, id: state.status });
@@ -154,6 +223,34 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
       assert.match(JSON.parse(sends.at(-1).content).text, /needs your input in Personal Agent/);
       assert.deepEqual(await pendingJobs(), []);
     }
+  });
+
+  await t.test('scheduled waits send one card and leave the final notification to the callback', async () => {
+    const runId = randomUUID();
+    await pool.query(`INSERT INTO personal_agent.schedule_runs
+      (schedule_id, scheduled_at, tenant_id, agent_id, aggregate_id, request_id, prompt, callback_url)
+      VALUES ($1, now(), $2, $3, $4, $5, 'brief', 'test')`, [randomUUID(), tenantId, agentId, aggregateId, runId]);
+    const request = { ...scheduled, id: randomUUID(), requestId: aggregateId + ':' + runId,
+      status: 'admitted', waiting: true, pendingInputs: [{ kind: 'tool_approval', id: 'pi_1', name: 'post' }] };
+    requests.set(request.id, request);
+    for (let i = 0; i < 2; i++) {
+      const id = randomUUID();
+      const event = 'request.waiting';
+      const body = JSON.stringify({ id, event, occurredAt: new Date(), request });
+      const signature = 'v1=' + createHmac('sha256', 'test').update(stamp + '.' + body).digest('hex');
+      assert.equal((await fetch(base + callbackPath, { method: 'POST', body, headers: {
+        ...headers, 'x-vela-event': event, 'x-vela-delivery-id': id, 'x-vela-signature': signature,
+      } })).status, 204);
+    }
+    assert.equal((await pendingJobs()).length, 1);
+    const before = sends.length;
+    await work();
+    assert.equal(sends.at(-1).msg_type, 'interactive');
+    request.status = 'completed';
+    await pool.query('UPDATE personal_agent.feishu_jobs SET available_at = now() WHERE vela_id = $1', [request.id]);
+    await work();
+    assert.equal(sends.length, before + 1);
+    assert.deepEqual(await pendingJobs(), []);
   });
 
   await t.test('retryable errors preserve the lease and a failed notice send never resubmits', async () => {
@@ -179,4 +276,21 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
     assert.deepEqual(sends.at(-1), sends.at(-2));
     assert.deepEqual(await pendingJobs(), []);
   });
+});
+
+test('Vela input uses the tenant endpoint with an unmodified approval payload', async t => {
+  let received;
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    received = [req.method, req.url, req.headers.authorization, JSON.parse(body)];
+    res.writeHead(202).end('{"delivery":"queued"}');
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const vela = createVela({ velaUrl: 'http://127.0.0.1:' + server.address().port, tenantKey: 'tenant' });
+  const id = randomUUID();
+  const body = { target: 'pi_1', kind: 'approve', payload: {}, idempotencyKey: randomUUID() };
+  await vela.input(id, body, performance.now() + 2400);
+  assert.deepEqual(received, ['POST', `/v1/requests/${id}/input`, 'Bearer tenant', body]);
 });

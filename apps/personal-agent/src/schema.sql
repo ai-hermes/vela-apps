@@ -212,3 +212,18 @@ CREATE TABLE IF NOT EXISTS personal_agent.feishu_jobs (
 CREATE INDEX IF NOT EXISTS feishu_pending ON personal_agent.feishu_jobs(app_id, available_at)
   WHERE available_at IS NOT NULL;
 ALTER TABLE personal_agent.feishu_jobs ADD COLUMN IF NOT EXISTS notice text;
+
+-- Web and scheduled requests only need approval cards, not a DM reply.
+ALTER TABLE personal_agent.feishu_jobs ADD COLUMN IF NOT EXISTS watched_request text;
+CREATE UNIQUE INDEX IF NOT EXISTS feishu_watched_request
+  ON personal_agent.feishu_jobs(app_id, vela_id) WHERE watched_request IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS personal_agent.feishu_approvals (
+  id uuid PRIMARY KEY,
+  job_id uuid NOT NULL REFERENCES personal_agent.feishu_jobs(id) ON DELETE CASCADE,
+  vela_id uuid NOT NULL,
+  target text NOT NULL,
+  sent boolean NOT NULL DEFAULT false,
+  decision text CHECK (decision IN ('approve', 'reject')),
+  UNIQUE (vela_id, target)
+);
