@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { deleteMemories, listMemories, message, searchMemories, type Memory, type Writer } from './api';
+import { listMemories, message, searchMemories, type Memory, type Writer } from './api';
+import { askDelete, cancelDelete, confirmDelete, idleConfirmation, type DeleteConfirmation } from './deleteConfirm';
 import { date } from './format';
 
 export function MemoriesView({ write }: { write: Writer }) {
@@ -10,6 +11,7 @@ export function MemoriesView({ write }: { write: Writer }) {
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [problem, setProblem] = useState('');
+  const [confirm, setConfirm] = useState<DeleteConfirmation>(idleConfirmation);
   const [deleting, setDeleting] = useState<string | null>(null);
 
   useEffect(() => { void load(null, ''); }, []);
@@ -33,12 +35,14 @@ export function MemoriesView({ write }: { write: Writer }) {
     void load(null, q);
   }
 
-  async function remove(memory: Memory) {
-    setDeleting(memory.id);
+  async function remove() {
+    const pending = confirm.pending;
+    setConfirm(idleConfirmation);
+    if (!pending) return;
+    setDeleting(pending);
     setProblem('');
     try {
-      await deleteMemories(write, [memory.id]);
-      setItems((previous) => previous.filter((item) => item.id !== memory.id));
+      await confirmDelete(write, { pending }, (id) => setItems((previous) => previous.filter((item) => item.id !== id)));
     } catch (error) { setProblem(message(error)); }
     finally { setDeleting(null); }
   }
@@ -60,7 +64,14 @@ export function MemoriesView({ write }: { write: Writer }) {
         <li key={memory.id} className="space-y-2 rounded-xl border border-line p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm font-semibold text-muted">{memory.collection} · saved {date(memory.createdAt)} · expires {date(memory.expiresAt)}</p>
-            <button disabled={deleting === memory.id} onClick={() => remove(memory)}>{deleting === memory.id ? 'Deleting…' : 'Delete'}</button>
+            {confirm.pending === memory.id
+              ? <div className="flex flex-wrap gap-2">
+                  <button className="primary" disabled={deleting === memory.id} onClick={remove}>
+                    {deleting === memory.id ? 'Deleting…' : 'Confirm delete'}
+                  </button>
+                  <button disabled={deleting === memory.id} onClick={() => setConfirm(cancelDelete())}>Cancel</button>
+                </div>
+              : <button onClick={() => setConfirm(askDelete(memory.id))}>Delete</button>}
           </div>
           <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{memory.text}</p>
         </li>
