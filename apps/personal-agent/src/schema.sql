@@ -231,6 +231,8 @@ ALTER TABLE personal_agent.feishu_approvals
   ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 1,
   ADD COLUMN IF NOT EXISTS wait_state text NOT NULL DEFAULT '',
   ADD COLUMN IF NOT EXISTS rejection_status integer,
+  ADD COLUMN IF NOT EXISTS decided_at timestamptz,
+  ADD COLUMN IF NOT EXISTS fallback_id uuid DEFAULT gen_random_uuid(),
   DROP CONSTRAINT IF EXISTS feishu_approvals_vela_id_target_key;
 CREATE UNIQUE INDEX IF NOT EXISTS feishu_approval_attempt
   ON personal_agent.feishu_approvals (vela_id, target, attempt);

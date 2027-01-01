@@ -210,6 +210,8 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
     const latestApprove = () => JSON.parse(sends.at(-1).content).body.elements[1].behaviors[0].value;
     await t.test('reopened wait gets a new card and key while old clicks remain inert', async () => {
       const count = sends.length;
+      request.pendingInputs = [pending];
+      request.updatedAt = new Date(Date.now() + 1).toISOString();
       pending.lastRejection = 'runtime rejected the input';
       await poll();
       await poll();
@@ -222,6 +224,40 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
       assert.equal(inputs.length, 3);
       assert.equal(inputs.at(-1).body.target, pending.id);
       assert.equal(inputs.at(-1).body.idempotencyKey, retry.business_id);
+    });
+
+    await t.test('a second reopen with identical rejection text issues a third key', async () => {
+      const second = latestApprove();
+      const count = sends.length;
+      const { rows: [row] } = await pool.query(
+        'SELECT decided_at FROM personal_agent.feishu_approvals WHERE id = $1', [second.business_id]);
+      request.updatedAt = row.decided_at.toISOString();
+      await poll();
+      assert.equal(sends.length, count);
+      request.updatedAt = new Date(row.decided_at.getTime() + 1).toISOString();
+      await poll();
+      await poll();
+      assert.equal(sends.length, count + 1);
+      const third = latestApprove();
+      assert.equal(new Set([approve, second, third].map(value => value.business_id)).size, 3);
+      assert.equal(await click(second), 200);
+      assert.equal(await click(third), 200);
+      assert.equal(await click(third), 200);
+      assert.equal(inputs.length, 4);
+      assert.equal(inputs.at(-1).body.idempotencyKey, third.business_id);
+      assert.equal(inputs.at(-1).body.target, pending.id);
+    });
+
+    await t.test('unverifiable reopen sends one fallback notice', async () => {
+      delete request.updatedAt;
+      await pool.query(`UPDATE personal_agent.feishu_approvals SET decided_at = now() - interval '1 minute'
+        WHERE id = $1`, [latestApprove().business_id]);
+      const count = sends.length;
+      await poll();
+      await poll();
+      assert.equal(sends.length, count + 1);
+      assert.match(JSON.parse(sends.at(-1).content).text, /needs your input in Personal Agent/);
+      request.pendingInputs = [];
     });
 
     await t.test('permanent input rejection commits and offers a fresh attempt', async () => {
@@ -249,7 +285,7 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
       assert.notEqual(retry.business_id, first.business_id);
       assert.equal(await click(first), 200);
       assert.equal(await click(retry), 200);
-      assert.equal(inputs.length, 4);
+      assert.equal(inputs.length, 5);
       assert.equal(inputs.at(-1).body.target, 'pi_4');
       assert.equal(inputs.at(-1).body.idempotencyKey, retry.business_id);
     });

@@ -31,10 +31,10 @@ function expired(input) {
     !((typeof value === 'number' ? value : Date.parse(value)) > Date.now()));
 }
 
-// Only wait-local changes identify a reopen. Other waits can change request.updatedAt.
+// Preserve the stored fingerprint format. Only the request exposes updatedAt.
 function waitState(input) {
-  if (input.lastRejection == null && input.updatedAt == null) return '';
-  return createHash('sha256').update(JSON.stringify([input.lastRejection, input.updatedAt])).digest('hex');
+  if (input.lastRejection == null) return '';
+  return createHash('sha256').update(JSON.stringify([input.lastRejection, null])).digest('hex');
 }
 
 export async function sendApprovals(pool, client, job, request, inputs) {
@@ -44,8 +44,25 @@ export async function sendApprovals(pool, client, job, request, inputs) {
     const state = waitState(input);
     const { rows: [previous] } = await pool.query(`SELECT * FROM personal_agent.feishu_approvals
       WHERE vela_id = $1 AND target = $2 ORDER BY attempt DESC LIMIT 1`, key);
+    if (previous && previous.job_id !== job.id) continue;
     let card = previous;
-    if (!previous || previous.wait_state !== state || previous.rejection_status) {
+    // A worker can fetch the snapshot before the click and read the row after it.
+    // Repeated runtime rejections may have identical text.
+    const updated = Date.parse(request.updatedAt);
+    const changed = previous?.wait_state !== state;
+    const fresh = previous?.decided_at && Number.isFinite(updated)
+      ? updated > previous.decided_at.getTime() : changed;
+    if (previous?.decision && !fresh) {
+      // Allow stale reads to settle. If freshness stays unverifiable, notify once
+      // without consuming the job's UUID for its eventual final reply.
+      if (previous.fallback_id && (!previous.decided_at || Date.now() - previous.decided_at >= 30_000)) {
+        await client.sendText({ receiveIdType: 'open_id', receiveId: job.open_id, uuid: previous.fallback_id,
+          text: 'This request needs your input in Personal Agent.' });
+        await pool.query('UPDATE personal_agent.feishu_approvals SET fallback_id = NULL WHERE id = $1', [previous.id]);
+      }
+      continue;
+    }
+    if (!previous || changed || previous.decision || previous.rejection_status) {
       const attempt = (previous?.attempt ?? 0) + 1;
       const inserted = await pool.query(`INSERT INTO personal_agent.feishu_approvals
         (id, job_id, vela_id, target, attempt, wait_state) VALUES ($1,$2,$3,$4,$5,$6)
@@ -86,6 +103,8 @@ export async function decide(db, options, vela, event, deadline) {
   const newer = await db.query(`SELECT 1 FROM personal_agent.feishu_approvals
     WHERE vela_id = $1 AND target = $2 AND attempt > $3`, [card.vela_id, card.target, card.attempt]);
   if (newer.rowCount) throw new HttpError(409, 'approval superseded');
+  // Capture the click before submission, since the runtime can reopen before POST returns.
+  const decidedAt = new Date();
   // The same key also covers a lost response or rollback after Vela accepted the input.
   try {
     await vela.input(card.vela_id, { idempotencyKey: card.id, target: card.target,
@@ -97,6 +116,7 @@ export async function decide(db, options, vela, event, deadline) {
       [card.id, error.status]);
     return rejected;
   }
-  await db.query('UPDATE personal_agent.feishu_approvals SET decision = $2 WHERE id = $1', [card.id, event.decision]);
+  await db.query('UPDATE personal_agent.feishu_approvals SET decision = $2, decided_at = $3 WHERE id = $1',
+    [card.id, event.decision, decidedAt]);
   return { toast: { type: 'success', content: '已提交审批决定' } };
 }
