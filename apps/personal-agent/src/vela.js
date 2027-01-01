@@ -99,8 +99,11 @@ export function createVela({ velaUrl, tenantKey, adminToken, tenantId, agentId }
       }
       return result;
     },
-    async request(id) {
-      const result = await call(`/v1/requests/${id}`);
+    async input(id, body, deadline) {
+      return call(`/v1/requests/${id}/input`, { body, deadline });
+    },
+    async request(id, deadline) {
+      const result = await call(`/v1/requests/${id}`, { deadline });
       validateRequest(result.request);
       if (result.request.id !== id) throw new HttpError(404, 'request not found');
       return result;
