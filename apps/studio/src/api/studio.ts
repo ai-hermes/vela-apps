@@ -90,6 +90,21 @@ export interface TemplateDto {
   updatedAt: string | null;
 }
 
+export interface PersonalSession {
+  aggregateId: string;
+  createdAt: string;
+  retiredAt: string | null;
+}
+
+export interface PersonalRequest {
+  id: string;
+  status: 'queued' | 'admitted' | 'completed' | 'failed';
+  promptPreview?: string;
+  answer?: { text: string };
+  failure?: { kind: string; reason?: string };
+  createdAt: string;
+}
+
 export interface ConsoleHealth {
   docsPoc?: boolean;
   status: string;
@@ -168,6 +183,10 @@ export const studioApi = {
       `/artifacts/center/${encodeURIComponent(requestId)}/${encodeURIComponent(id)}`, { signal },
     ),
   health: () => call<ConsoleHealth>('/healthz'),
+  personalSessions: () => call<{ sessions: PersonalSession[] }>('/personal/sessions'),
+  personalRequests: (aggregateId: string, cursor?: string) =>
+    call<{ items: PersonalRequest[]; nextCursor: string | null }>(
+      `/personal/sessions/${encodeURIComponent(aggregateId)}/requests${query({ cursor })}`),
 
   /* 定时任务 */
   scheduledTemplates: () => call<{ items: ScheduledTemplateDto[] }>('/scheduled/templates'),

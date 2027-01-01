@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { Bot } from 'lucide-react';
 import { ArtifactIcon, ClockIcon, PlusIcon, ZapIcon } from '@/components/common/studio-icons';
 import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
@@ -25,6 +26,7 @@ const NAV_ITEMS = [
   { to: '/scheduled', label: '定时任务', icon: ClockIcon },
   { to: '/artifacts', label: '产物中心', icon: ArtifactIcon },
   { to: '/skills', label: '技能市场', icon: ZapIcon },
+  { to: '/personal-agent', label: 'Personal Agent', icon: Bot },
 ] as const;
 
 export function AppSidebar() {

@@ -13,6 +13,7 @@ import { templateRoutes } from './routes/templates.ts';
 import { velaV1Routes } from './routes/vela-v1.ts';
 import { docsEditorAccess, docsRoutes, type DocsPoc } from './routes/docs-poc.ts';
 import { createStaticHandler, type StaticHandler } from './static.ts';
+import { personalAgentRoutes } from './routes/personal.ts';
 
 export interface AppOptions {
   db: Db;
@@ -30,6 +31,9 @@ export interface AppOptions {
   tenantId?: string;
   /** 静态 SPA 目录（`dist/`）；未设置时不启用静态托管，行为不变 */
   staticDir?: string;
+  /** Personal Agent 只读服务端接口；仅在 OIDC 模式可用 */
+  personalAgentUrl?: string;
+  personalAgentToken?: string;
   fetchImpl?: typeof fetch;
   now?: () => Date;
 }
@@ -182,6 +186,10 @@ export function createApp(options: AppOptions) {
           return;
         case 'templates':
           await templateRoutes(ctx, req, res, url, rest);
+          return;
+        case 'personal':
+          await personalAgentRoutes({ ownerSubject: ctx.ownerSubject, issuer: oidcUser?.issuer, base: options.personalAgentUrl,
+            token: options.personalAgentToken, fetchImpl: vela.fetchImpl }, req, res, url, rest);
           return;
         default:
           throw new HttpError(404, 'not found');

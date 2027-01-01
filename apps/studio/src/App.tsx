@@ -12,6 +12,7 @@ import { ScheduledTaskPage } from '@/pages/ScheduledTaskPage';
 import { ArtifactCenterPage } from '@/pages/ArtifactCenterPage';
 import { DocsPocPage } from '@/pages/DocsPocPage';
 import { SkillCenterPage } from '@/pages/SkillCenterPage';
+import { PersonalAgentPage } from '@/pages/PersonalAgentPage';
 
 export default function App() {
   const init = useChatStore((s) => s.init);
@@ -33,6 +34,7 @@ export default function App() {
             <Route path="/docs-poc/:requestId/:artifactId" element={<DocsPocPage />} />
             <Route path="/artifacts" element={<ArtifactCenterPage />} />
             <Route path="/skills" element={<SkillCenterPage />} />
+            <Route path="/personal-agent" element={<PersonalAgentPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>

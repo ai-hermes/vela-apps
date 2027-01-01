@@ -16,6 +16,7 @@ export interface OidcOptions {
 }
 export interface StudioIdentity {
   subject: string;
+  issuer: string;
   displayName: string;
   email?: string;
   tenantId: string;
@@ -61,9 +62,9 @@ export function createOidc(db: Db, options: OidcOptions) {
   const identity = async (req: IncomingMessage): Promise<StudioIdentity | null> => {
     const value = cookie(req, SESSION);
     if (!value) return null;
-    const row = await db.one<{subject: string; display_name: string; email: string | null; tenant_id: string; csrf_token: string; expires_at: Date}>(
+    const row = await db.one<{subject: string; issuer: string; display_name: string; email: string | null; tenant_id: string; csrf_token: string; expires_at: Date}>(
       'SELECT * FROM oidc_sessions WHERE token_hash=$1 AND expires_at > now()', [oidcSessionHash(req)]);
-    return row ? {subject: row.subject, displayName: row.display_name, email: row.email ?? undefined,
+    return row ? {subject: row.subject, issuer: row.issuer, displayName: row.display_name, email: row.email ?? undefined,
       tenantId: row.tenant_id, csrfToken: row.csrf_token, expiresAt: row.expires_at.toISOString()} : null;
   };
   const assertWrite = (req: IncomingMessage, user: StudioIdentity) => {

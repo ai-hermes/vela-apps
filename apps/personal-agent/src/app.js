@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { watchApprovals } from './approvals.js';
 import { feishuRoute } from './feishu.js';
-import { HttpError, json, parse, readJson, uuidPattern } from './http.js';
+import { hash, HttpError, json, parse, readJson, uuidPattern } from './http.js';
 import { createActorVerifier, createMemory } from './memory.js';
 import { callbackRoute, notificationRoutes } from './notifications.js';
 import { createOidc } from './oidc.js';
@@ -17,6 +18,7 @@ const submission = z.strictObject({
   prompt: z.string().trim().min(1).refine((prompt) => !prompt.includes('\0') && prompt.isWellFormed() && Buffer.byteLength(prompt) <= 64 * 1024),
 });
 const sessionPath = /^\/api\/sessions\/([a-z0-9-]{1,63})\/(rotate|requests)$/;
+const studioSessionPath = /^\/api\/sessions\/[a-z0-9-]{1,63}\/requests$/;
 const webRoot = new URL('../web/dist/', import.meta.url);
 const contentTypes = { js: 'text/javascript', css: 'text/css' };
 
@@ -31,6 +33,21 @@ export function createApp(pool, options) {
   const memories = memoryRoutes(pool, options);
   const callback = callbackRoute(pool, options, vela);
   const feishu = feishuRoute(pool, options, vela);
+  const studioCredential = options.studioToken && Buffer.from(hash(`Bearer ${options.studioToken}`));
+
+  // Studio is a trusted server-side client. It can only read session history for
+  // the verified OIDC subject it asserts; all ownership checks remain below.
+  function studioIdentity(req, url) {
+    if (!studioCredential || req.method !== 'GET' ||
+        (url.pathname !== '/api/sessions' && !studioSessionPath.test(url.pathname))) return undefined;
+    const supplied = Buffer.from(hash(req.headers.authorization ?? ''));
+    const subject = req.headers['x-studio-subject'];
+    if (!timingSafeEqual(supplied, studioCredential) || req.headers['x-studio-issuer'] !== options.issuerId ||
+        typeof subject !== 'string' || !subject || subject.length > 512 || subject.includes('\0') || !subject.isWellFormed()) {
+      throw new HttpError(401, 'login required');
+    }
+    return { issuer: req.headers['x-studio-issuer'], subject };
+  }
 
   return createServer(async (req, res) => {
     try {
@@ -53,7 +70,7 @@ export function createApp(pool, options) {
         if (await serveWeb(req, res, pathname)) return;
         throw new HttpError(404, 'route not found');
       }
-      const user = await oidc.identity(req);
+      const user = await oidc.identity(req) ?? studioIdentity(req, url);
       if (!user) throw new HttpError(401, 'login required');
       if (method === 'POST') {
         oidc.assertWrite(req, user);
