@@ -35,7 +35,7 @@ export function fakeVela(bytes: Buffer, mediaType = DOCS_MEDIA_TYPE) {
     } else {
       const id = randomUUID();
       const ref = { uri: `vela-artifact://artifacts/synthetic-tenant/${id}`,
-        name: publication.mediaType === DOCS_MEDIA_TYPE ? 'release-notes.zip' : 'release-notes.md',
+        name: publication.mediaType === MARKDOWN_MEDIA_TYPE ? 'release-notes.md' : 'release-notes.zip',
         mediaType: publication.mediaType, digest: `sha256:${digest(publication.bytes)}`, size: publication.bytes.length };
       const artifact = { id, tenantId: row.tenantId, requestId: row.id, createdAt: row.createdAt,
         updatedAt: row.createdAt, state: 'uploaded', ...ref };

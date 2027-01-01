@@ -69,8 +69,8 @@ function DocsReview({ path, sourceUrl, renew }: { path: string; sourceUrl: strin
 
   return (
     <main className="mx-auto w-full max-w-3xl space-y-5 px-6 py-8">
-      <h1 className="text-xl font-semibold">编辑文档</h1>
-      <p className="text-sm text-muted-foreground">在编辑器中修改文档并添加选区评论。等待保存后，在此刷新并选择要发送给当前会话的评论。编辑授权最长 20 分钟。编辑器会在到期前提示确认保存并续期。</p>
+      <h1 className="text-xl font-semibold">编辑产物</h1>
+      <p className="text-sm text-muted-foreground">在编辑器中修改文档、幻灯片或表格并添加评论。等待保存后，在此刷新并选择要发送给当前会话的评论。编辑授权最长 20 分钟。编辑器会在到期前提示确认保存并续期。</p>
       {renew && <label className="flex items-center gap-2 text-sm">
         <input type="checkbox" checked={saved} onChange={(event) => setSaved(event.target.checked)} />
         我已确认更改已保存，或已另行保存尚未同步的内容。
