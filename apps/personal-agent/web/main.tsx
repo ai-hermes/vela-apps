@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, authSession, createWriter, message, replacementSession, sessionPath, sessionWasRotated, submitPrompt,
   type AgentRequest, type PendingSubmission, type RequestPage, type Session, type Writer } from './api';
+import { MemoriesView } from './MemoriesView';
 import { NotificationsView } from './NotificationsView';
 import { RequestCard } from './RequestList';
 import './styles.css';
@@ -161,7 +162,7 @@ function History({ current, target }: { current: Session; target?: string }) {
   </>;
 }
 
-type Tab = 'conversation' | 'history' | 'notifications';
+type Tab = 'conversation' | 'history' | 'notifications' | 'memories';
 
 function Workspace({ write, initial }: { write: Writer; initial: Session }) {
   const [session, setSession] = useState(initial);
@@ -203,6 +204,7 @@ function Workspace({ write, initial }: { write: Writer; initial: Session }) {
         <button aria-pressed={tab === 'conversation'} onClick={show('conversation')}>Conversation</button>
         <button aria-pressed={tab === 'history'} onClick={show('history')}>History</button>
         <button aria-pressed={tab === 'notifications'} onClick={show('notifications')}>Notifications</button>
+        <button aria-pressed={tab === 'memories'} onClick={show('memories')}>Memories</button>
       </nav>
       <div hidden={tab !== 'conversation'}>
         <Conversation key={session.aggregateId} session={session} composer={(onRequest) =>
@@ -212,6 +214,7 @@ function Workspace({ write, initial }: { write: Writer; initial: Session }) {
       {tab === 'history' && <History current={session} target={targetSession} />}
       {tab === 'notifications' && <NotificationsView write={write}
         onOpenSession={(aggregateId) => { setTargetSession(aggregateId); setTab('history'); }} />}
+      {tab === 'memories' && <MemoriesView write={write} />}
     </main>
   </>;
 }

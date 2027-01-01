@@ -16,7 +16,7 @@ Start at the workspace root and fill in `.env` before starting the app. Use Node
 
 Serve the browser routes over HTTPS with the configured public origin. The app uses an HTTP listener behind the TLS endpoint. Keep DB credentials, the Vela tenant key, and the Vela admin lookup token in server secrets. The admin lookup uses Vela's existing admin bearer credential. The browser API uses only the tenant key when talking to Vela. Use a trusted HTTPS control-plane endpoint or the explicit HTTP loopback option for local development. For private CAs, configure Node's trust store on the app host.
 
-Open the configured `PERSONAL_PUBLIC_URL` to sign in and use your current conversation. Rotate from the conversation page and open History to browse read-only requests by session. Notifications lists scheduled-task results with read/unread state and a link to the session that produced them. If submission fails with an uncertain outcome, use **Retry submission** to resend the same prompt and request ID. The app serves the built files from `web/dist` on the same origin as its browser API. Rebuild after changing frontend sources.
+Open the configured `PERSONAL_PUBLIC_URL` to sign in and use your current conversation. Rotate from the conversation page and open History to browse read-only requests by session. Notifications lists scheduled-task results with read/unread state and a link to the session that produced them; Memories lists, searches and deletes the signed-in user's own memory. If submission fails with an uncertain outcome, use **Retry submission** to resend the same prompt and request ID. The app serves the built files from `web/dist` on the same origin as its browser API. Rebuild after changing frontend sources.
 
 ## Browser API
 
@@ -66,6 +66,16 @@ Each notification carries `scheduleId`, `velaRequestId`, `status`, `result`, `cr
 The list returns `{ notifications, nextCursor }` in descending `(createdAt, id)` order. The default page size is 50 and `limit` accepts integers from 1 to 100. Pass `nextCursor` unchanged as `cursor` for the next page. A `null` cursor signals the end. New results appear on a fresh first page. Expired results can disappear between pages.
 
 The app prunes read and unread notifications 90 days after creation and delivery receipts 90 days after the later of receipt and event occurrence. Existing receipts without a timestamp get 90 days from migration. Cleanup runs at startup and every minute in bounded batches across replicas, including when callback dispatch is paused. Signed request callbacks whose `occurredAt` is at least 90 days old are acknowledged without reconciliation, including manual redrives. The run retains a record that its terminal notification was created, so a different delivery cannot recreate a pruned result.
+
+### Memories
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/memories?limit=&cursor=` | List the signed-in user's live memories, newest first. Both parameters are optional. |
+| `GET /api/memories/search?q=&limit=&cursor=` | Case-insensitive substring search over the user's live memory text, newest first. `q` is required and up to 2 KiB. |
+| `POST /api/memories/delete` | Delete owned memories by `{ids}` (1 to 64 UUIDs). Returns `{deleted}`. |
+
+The memory routes expose the same partition the Memory MCP tools serve: only the signed-in user's rows in `personal_agent.memories`, enforced by the owner lookup and the row-level security policy, never other users' rows. Each memory returns `id`, `collection`, `text`, `createdAt` and `expiresAt`; expired rows are excluded. List and search paginate with the same keyset cursor and limits as notifications.
 
 ### Ownership schema
 

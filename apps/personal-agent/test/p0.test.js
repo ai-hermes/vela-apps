@@ -648,6 +648,50 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
       assert.ok(otherOwner.notifications.every(({ id }) => !ids.includes(id)));
       assert.equal(otherOwner.nextCursor, null);
     });
+
+    await t.test('memory management routes list, search and delete only the owner\'s memories', async () => {
+      const remember = async (actor, text) => (await result(tool(restarted, actor.jwt, 'remember', { text }))).id;
+      const aliceFirst = await remember(replacementActor, 'Alice likes espresso');
+      const aliceSecond = await remember(replacementActor, 'Alice works at Example Corp');
+      const bobMemory = await remember(bobActor, 'Bob likes matcha');
+      const list = async (user, query = 'memories') => (await (await expect(api(restarted, user, query), 200)).json());
+      const del = async (user, ids, status = 200) => (await (await expect(api(restarted, user, 'memories/delete', 'POST', { ids }), status)).json());
+      const texts = (page) => page.memories.map(({ text }) => text);
+
+      const aliceList = await list(alice);
+      assert.deepEqual(texts(aliceList).sort(), ['Alice likes espresso', 'Alice works at Example Corp']);
+      assert.equal(aliceList.nextCursor, null);
+      assert.ok(aliceList.memories.every(({ collection }) => collection === 'default'));
+      const bobList = await list(bob);
+      assert.ok(texts(bobList).some((text) => text === 'Bob likes matcha') && texts(bobList).every((text) => text.startsWith('Bob')));
+
+      const search = async (user, q) => (await (await expect(api(restarted, user, `memories/search?q=${encodeURIComponent(q)}`), 200)).json());
+      assert.deepEqual(texts(await search(alice, 'espresso')), ['Alice likes espresso']);
+      assert.equal((await search(alice, 'matcha')).memories.length, 0);
+      assert.deepEqual(texts(await search(bob, 'matcha')), ['Bob likes matcha']);
+      assert.equal((await search(alice, 'EXAMPLE')).memories.length, 1);
+
+      const page = await list(alice, 'memories?limit=1');
+      const rest = await list(alice, `memories?limit=1&cursor=${page.nextCursor}`);
+      assert.equal(page.memories.length, 1);
+      assert.equal(rest.memories.length, 1);
+      assert.equal(rest.nextCursor, null);
+      assert.deepEqual(new Set([...texts(page), ...texts(rest)]), new Set(texts(aliceList)));
+
+      for (const query of ['memories?limit=0', 'memories?limit=101', 'memories?limit=1&limit=2', 'memories?cursor=broken',
+        'memories?offset=1', 'memories/search?q=', `memories/search?q=${'a'.repeat(2049)}`, 'memories/search?q=espresso&q=tea']) {
+        await expect(api(restarted, alice, query), 400);
+      }
+
+      await del({ ...alice, csrf: '' }, [aliceFirst], 403);
+      await del(alice, ['not-a-uuid'], 400);
+      assert.deepEqual(await del(alice, [aliceFirst]), { deleted: 1 });
+      assert.equal((await list(alice)).memories.length, 1);
+      assert.deepEqual(await del(bob, [aliceSecond]), { deleted: 0 });
+      assert.deepEqual(texts(await list(alice)), ['Alice works at Example Corp']);
+      assert.deepEqual(await del(bob, [bobMemory]), { deleted: 1 });
+      assert.ok(texts(await list(bob)).every((text) => text !== 'Bob likes matcha'));
+    });
   } finally {
     for (const { hold } of slow) hold.release.resolve();
     await Promise.allSettled(pending);

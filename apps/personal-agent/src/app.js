@@ -5,6 +5,7 @@ import { HttpError, json, parse, readJson, uuidPattern } from './http.js';
 import { createActorVerifier, createMemory } from './memory.js';
 import { callbackRoute, notificationRoutes } from './notifications.js';
 import { createOidc } from './oidc.js';
+import { memoryRoutes } from './memories.js';
 import { scheduleRoutes } from './scheduler.js';
 import { createSessions } from './store.js';
 import { createVela } from './vela.js';
@@ -25,6 +26,7 @@ export function createApp(pool, options) {
 
   const schedules = scheduleRoutes(pool, options, sessions);
   const notifications = notificationRoutes(pool, options);
+  const memories = memoryRoutes(pool, options);
   const callback = callbackRoute(pool, options, vela);
 
   return createServer(async (req, res) => {
@@ -56,6 +58,7 @@ export function createApp(pool, options) {
 
       if (await schedules(req, res, url, user, oidc.assertWrite)) return;
       if (await notifications(req, res, url, user, assertEmpty)) return;
+      if (await memories(req, res, url, user)) return;
 
       if (method === 'POST' && pathname === '/api/sessions/current') {
         await assertEmpty(req);
