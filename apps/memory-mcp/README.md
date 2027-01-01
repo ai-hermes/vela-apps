@@ -275,7 +275,7 @@ directly. Use a disposable PostgreSQL 17 database owned by a login role with
   retains an existing version tag. To release a new version, update both
   `VERSION` and the image tag in `deploy/kubernetes.yaml`. If publication fails,
   rerun the Actions run for the push that changed `VERSION`.
-- The Kubernetes manifest uses `ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.0`.
+- The Kubernetes manifest uses `ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.1`.
   Wait for the first `main` build to publish it, grant the target environment
   pull access, and check that the tag resolves to the release digest in the
   workflow summary. Use that digest for rollouts and lab evidence.
