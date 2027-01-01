@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { z } from 'zod';
+import { feishuRoute } from './feishu.js';
 import { HttpError, json, parse, readJson, uuidPattern } from './http.js';
 import { createActorVerifier, createMemory } from './memory.js';
 import { callbackRoute, notificationRoutes } from './notifications.js';
@@ -26,12 +27,14 @@ export function createApp(pool, options) {
   const schedules = scheduleRoutes(pool, options, sessions);
   const notifications = notificationRoutes(pool, options);
   const callback = callbackRoute(pool, options, vela);
+  const feishu = feishuRoute(pool, options);
 
   return createServer(async (req, res) => {
     try {
       const url = new URL(req.url, options.publicUrl);
       const { pathname } = url;
       const method = req.method;
+      if (await feishu(req, res, url)) return;
       if (await callback(req, res, url)) return;
       if (method === 'GET' && pathname === '/healthz') return json(res, 200, { status: 'ok' });
       if (pathname === '/mcp') return await memory(req, res);

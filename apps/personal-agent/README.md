@@ -98,4 +98,26 @@ From the workspace root run `pnpm install --frozen-lockfile` and `pnpm --filter 
 
 To repeat browser acceptance, build the UI and run `node apps/personal-agent/web/browser-fixture.js` with `PERSONAL_TEST_DATABASE_URL` set to a fresh disposable local database as above. Open the printed loopback URL, approve the test login, and send a prompt. The double transitions through queued and running before returning a Markdown answer. Send a second prompt to exercise history pagination, then rotate once both requests settle, select the retired session in History, load older requests, and sign out. Prompts containing `failure` produce a terminal failure. The exact prompts `Rate limit` and `Conflict` return 429 and 409, respectively.
 
-Live Vela and Substrate verification is still outstanding. In a lab, submit requests for two OIDC users, verify distinct dedicated Actors, and write and recall separate preferences through the runtime MCP bridge. Suspend and wake an Actor, then restart its Actor or runtime and verify recall again. Rotate and verify the new Actor can recall only its owner's memory. Confirm the old Actor's memory calls fail and the owner can still read its history. This also exercises gateway JWT injection and certificate trust. Local Vela doubles verify the submitted callback URL and signed delivery. Live callback registration and delivery remain unverified. P2 Feishu and P3 delegated GitHub OAuth are subsequent work.
+Live Vela and Substrate verification is still outstanding. In a lab, submit requests for two OIDC users, verify distinct dedicated Actors, and write and recall separate preferences through the runtime MCP bridge. Suspend and wake an Actor, then restart its Actor or runtime and verify recall again. Rotate and verify the new Actor can recall only its owner's memory. Confirm the old Actor's memory calls fail and the owner can still read its history. This also exercises gateway JWT injection and certificate trust. Local Vela doubles verify the submitted callback URL and signed delivery. Live callback registration and delivery remain unverified. Feishu approval cards and P3 delegated GitHub OAuth are subsequent work.
+
+## Feishu direct messages and reminders
+
+This optional integration handles private text messages only. Group mentions and approval cards are ignored. Use one self-built Feishu app per Personal Agent deployment. Keep the repository's `packages/feishu` alongside `apps/personal-agent` at runtime.
+
+1. In the Feishu developer console, enable **Bot**. Grant `im:message.p2p_msg:readonly` and `im:message:send_as_bot`. Set the **Encrypt Key** and obtain the **Verification Token** under **Events & Callbacks**.
+2. Inject all five settings below through environment variables or a deployment Secret. Leave all unset to disable Feishu. Never commit or log credentials. Use the same settings on all replicas.
+3. Have each user sign in on the web and open a current session. An administrator must independently verify the user's OIDC subject and Feishu open ID for this app before binding them. Use the exact subject under `PERSONAL_OIDC_ISSUER` in the configured Vela tenant and agent. Names, emails and union IDs are never used. Missing bindings or missing web sessions return HTTP 403. Duplicate subjects or open IDs prevent startup.
+4. Start the server. Under **Events & Callbacks → Events**, set the HTTPS request URL to `${PERSONAL_PUBLIC_URL}/api/feishu/events` (one slash before `api`). Complete URL verification and subscribe to **Receive message v2.0** (`im.message.receive_v1`). Publish the version and have the tenant administrator approve permissions and user availability. Send a private text and verify it appears in the same web session.
+5. For scheduled messages also configure the P1 Vela callback described above. New terminal notifications remain available on the web and go privately to bound users. To revoke or change bindings, stop all replicas, update the settings and restart together. Rebuild bindings when changing the app or OIDC issuer.
+
+| Environment variable | Value |
+| --- | --- |
+| `PERSONAL_FEISHU_APP_ID` | App ID from Credentials |
+| `PERSONAL_FEISHU_APP_SECRET` | App Secret |
+| `PERSONAL_FEISHU_ENCRYPT_KEY` | Encrypt Key |
+| `PERSONAL_FEISHU_VERIFICATION_TOKEN` | Verification Token |
+| `PERSONAL_FEISHU_BINDINGS` | JSON array of pairs, e.g. `[{"openId":"<app-scoped open_id>","subject":"<OIDC sub>"}]` |
+
+The server checks the signature, timestamp and app ID, then commits event deduplication and message enqueue together. The worker uses the web submission path with the session pinned at intake. If rotation wins before submission, the bot asks the user to resend. Permanent request errors produce a failure notice. If the request needs input, the bot directs the user to Personal Agent and stops polling. The eventual result remains available on the web. Long replies show a preview. The complete answer stays in web history.
+
+PostgreSQL retains event and message IDs for seven days. The worker clears queued prompts after acceptance, checks the binding again at dispatch and retries failed sends after a two-minute lease. A stable send UUID protects retries within Feishu's one-hour deduplication window. A lost acknowledgement followed by a longer outage can cause a duplicate. Pending jobs expire during the same seven-day cleanup.

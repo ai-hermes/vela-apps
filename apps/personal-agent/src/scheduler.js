@@ -202,7 +202,7 @@ export function createScheduler(pool, { tenantId, agentId, callbackUrl }, sessio
   return { scan, dispatch };
 }
 
-async function findAccepted(vela, aggregateId, requestId) {
+export async function findAccepted(vela, aggregateId, requestId) {
   const deadline = performance.now() + 5000;
   let cursor;
   do {
@@ -219,7 +219,7 @@ export function startScheduler(scheduler) {
   return () => Promise.all([stopScan(), stopDispatch()]);
 }
 
-function poll(runOne) {
+export function poll(runOne) {
   let timer;
   let running;
   let stopped = false;
