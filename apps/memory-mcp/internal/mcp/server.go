@@ -20,7 +20,7 @@ import (
 
 const (
 	serverName    = "vela-memory-mcp"
-	serverVersion = "0.1.0"
+	serverVersion = "0.1.1"
 	defaultBody   = 1 << 20
 )
 
@@ -298,6 +298,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type callParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
+	// The Vela bridge injects idempotency metadata as params._meta when a
+	// stable tool idempotency key is available (vela docs/mcp-service-contract.md
+	// §3.3). Accept and ignore it — it is metadata only and never a dedup key;
+	// remember keeps using arguments.idempotencyKey. Any other unknown field
+	// still fails strict decoding below.
+	Meta json.RawMessage `json:"_meta,omitempty"`
 }
 
 func (s *Server) failTool(w http.ResponseWriter, env rpcEnvelope, binding auth.Binding, aggregate, tool, collection string, cerr *CallError) {
@@ -315,6 +321,15 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, env rpcE
 		if err := decodeStrict(env.Params, &params); err != nil {
 			writeRPCError(w, http.StatusBadRequest, env.ID, -32602, "invalid params")
 			return
+		}
+		// MCP spec: params._meta, when present, must be a JSON object. Accept and
+		// ignore its contents; a non-object (or invalid JSON) is a protocol error.
+		if len(bytes.TrimSpace(params.Meta)) > 0 && !bytes.Equal(bytes.TrimSpace(params.Meta), []byte("null")) {
+			var meta map[string]json.RawMessage
+			if err := json.Unmarshal(params.Meta, &meta); err != nil || meta == nil {
+				writeRPCError(w, http.StatusBadRequest, env.ID, -32602, "invalid params")
+				return
+			}
 		}
 	}
 	if !isKnownTool(params.Name) {
