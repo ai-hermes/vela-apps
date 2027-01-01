@@ -1,38 +1,41 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { listMemories, message, searchMemories, type Memory, type Writer } from './api';
+import { message, type Writer } from './api';
 import { askDelete, cancelDelete, confirmDelete, idleConfirmation, type DeleteConfirmation } from './deleteConfirm';
 import { date } from './format';
+import { emptyView, loadView, startView, type MemoryView } from './memories';
 
 export function MemoriesView({ write }: { write: Writer }) {
   const [query, setQuery] = useState('');
-  const [searched, setSearched] = useState('');
-  const [items, setItems] = useState<Memory[]>([]);
-  const [cursor, setCursor] = useState<string | null>(null);
+  const [view, setView] = useState<MemoryView>(emptyView);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [problem, setProblem] = useState('');
   const [confirm, setConfirm] = useState<DeleteConfirmation>(idleConfirmation);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const searched = view.term;
 
-  useEffect(() => { void load(null, ''); }, []);
+  useEffect(() => { void load(emptyView, null); }, []);
 
-  async function load(nextCursor: string | null, q: string) {
+  async function load(base: MemoryView, cursor: string | null) {
     setBusy(true);
     setProblem('');
     try {
-      const page = q ? await searchMemories(q, nextCursor) : await listMemories(nextCursor);
-      setItems((previous) => nextCursor ? [...previous, ...page.memories] : page.memories);
-      setCursor(page.nextCursor);
+      setView(await loadView(base, cursor));
       setLoaded(true);
     } catch (error) { setProblem(message(error)); }
     finally { setBusy(false); }
   }
 
+  function open(term: string) {
+    const next = startView(term);
+    setView(next);
+    setLoaded(false);
+    void load(next, null);
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const q = query.trim();
-    setSearched(q);
-    void load(null, q);
+    open(query.trim());
   }
 
   async function remove() {
@@ -42,7 +45,8 @@ export function MemoriesView({ write }: { write: Writer }) {
     setDeleting(pending);
     setProblem('');
     try {
-      await confirmDelete(write, { pending }, (id) => setItems((previous) => previous.filter((item) => item.id !== id)));
+      await confirmDelete(write, { pending }, (id) =>
+        setView((previous) => ({ ...previous, items: previous.items.filter((item) => item.id !== id) })));
     } catch (error) { setProblem(message(error)); }
     finally { setDeleting(null); }
   }
@@ -54,13 +58,13 @@ export function MemoriesView({ write }: { write: Writer }) {
       <input id="memory-query" type="search" value={query} onChange={(event) => setQuery(event.target.value)}
         placeholder="Search your memories" className="block min-w-48 flex-1 rounded-lg border border-line p-3" />
       <button className="primary" disabled={!query.trim() || busy}>Search</button>
-      {searched && <button type="button" onClick={() => { setSearched(''); void load(null, ''); }}>Clear search</button>}
+      {searched && <button type="button" onClick={() => open('')}>Clear search</button>}
     </form>
     {searched && <p className="mb-3 text-sm text-muted">Results for “{searched}”.</p>}
     {busy && !loaded && <p role="status">Loading memories…</p>}
-    {loaded && items.length === 0 && <p className="py-6 text-muted">{searched ? 'No memories match the search.' : 'No memories yet.'}</p>}
+    {loaded && view.items.length === 0 && <p className="py-6 text-muted">{searched ? 'No memories match the search.' : 'No memories yet.'}</p>}
     <ul className="space-y-3">
-      {items.map((memory) => (
+      {view.items.map((memory) => (
         <li key={memory.id} className="space-y-2 rounded-xl border border-line p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm font-semibold text-muted">{memory.collection} · saved {date(memory.createdAt)} · expires {date(memory.expiresAt)}</p>
@@ -78,6 +82,8 @@ export function MemoriesView({ write }: { write: Writer }) {
       ))}
     </ul>
     {problem && <p role="alert" className="my-3">{problem}</p>}
-    {(cursor || problem) && <button disabled={busy} onClick={() => load(cursor, searched)}>{problem ? 'Retry loading memories' : 'Load older memories'}</button>}
+    {(view.cursor || problem) && <button disabled={busy} onClick={() => load(view, view.cursor)}>
+      {problem ? 'Retry loading memories' : 'Load older memories'}
+    </button>}
   </section>;
 }
