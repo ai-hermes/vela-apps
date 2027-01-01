@@ -16,7 +16,7 @@ Start at the workspace root and fill in `.env` before starting the app. Use Node
 
 Serve the browser routes over HTTPS with the configured public origin. The app uses an HTTP listener behind the TLS endpoint. Keep DB credentials, the Vela tenant key, and the Vela admin lookup token in server secrets. The admin lookup uses Vela's existing admin bearer credential. The browser API uses only the tenant key when talking to Vela. Use a trusted HTTPS control-plane endpoint or the explicit HTTP loopback option for local development. For private CAs, configure Node's trust store on the app host.
 
-Open the configured `PERSONAL_PUBLIC_URL` to sign in and use your current conversation. Rotate from the conversation page and open History to browse read-only requests by session. If submission fails with an uncertain outcome, use **Retry submission** to resend the same prompt and request ID. The app serves the built files from `web/dist` on the same origin as its browser API. Rebuild after changing frontend sources.
+Open the configured `PERSONAL_PUBLIC_URL` to sign in and use your current conversation. Rotate from the conversation page and open History to browse read-only requests by session. Notifications lists scheduled-task results with read/unread state and a link to the session that produced them. If submission fails with an uncertain outcome, use **Retry submission** to resend the same prompt and request ID. The app serves the built files from `web/dist` on the same origin as its browser API. Rebuild after changing frontend sources.
 
 ## Browser API
 
@@ -57,9 +57,11 @@ Set `PERSONAL_VELA_CALLBACK_SECRET` to start the scheduler on each replica. Regi
 | Method and path | Behavior |
 | --- | --- |
 | `GET /api/notifications?limit=&cursor=` | List the signed-in user's scheduled request results, newest first. Both parameters are optional. |
-| `POST /api/notifications/:id/read` | Mark an owned notification read and return it. Repeated calls preserve `readAt`. |
+| `POST /api/notifications/:id/read` | Mark an owned notification read (`{}` or `{read: true}`) or unread (`{read: false}`) and return it. Repeated calls preserve `readAt`. |
 
 The callback receiver follows [Vela's callback contract](https://github.com/ai-hermes/vela/blob/main/docs/callbacks.md). It verifies the HMAC over the timestamp and raw bytes with a five-minute clock tolerance, then reconciles the matching scheduled request with the Vela detail endpoint. Nonterminal waiting events are acknowledged. A waiting delivery can record the terminal result if the request has already settled. Delivery receipts and notifications commit together, and each Vela request produces at most one notification. The result is Vela's `answer` or `failure` from request detail.
+
+Each notification carries `scheduleId`, `velaRequestId`, `status`, `result`, `createdAt` and `readAt` plus the source session `aggregateId` (from the run that produced it) and the schedule's `scheduleCron`, `scheduleTimezone` and `schedulePrompt` so the UI can link back to the session or describe the scheduled task. A deleted schedule leaves the schedule fields null while the notification remains readable.
 
 The list returns `{ notifications, nextCursor }` in descending `(createdAt, id)` order. The default page size is 50 and `limit` accepts integers from 1 to 100. Pass `nextCursor` unchanged as `cursor` for the next page. A `null` cursor signals the end. New results appear on a fresh first page. Expired results can disappear between pages.
 

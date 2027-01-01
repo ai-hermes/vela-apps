@@ -1,36 +1,21 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { aggregatePattern, HttpError, json, uuidPattern } from './http.js';
+import { z } from 'zod';
+import { aggregatePattern, HttpError, json, parse, readJson, uuidPattern } from './http.js';
+import { pageParams } from './page.js';
 import { scheduleTransaction, withOwner } from './scheduler.js';
 
 export const callbackPath = '/api/vela/callback';
 const requestEvents = ['request.waiting', 'request.completed', 'request.failed'];
-const fields = `id, schedule_id AS "scheduleId", vela_request_id AS "velaRequestId", status, result,
-  created_at AS "createdAt", read_at AS "readAt"`;
+// Include the source session (schedule_runs) and schedule so the UI can link a
+// notification back to the run that produced it. Schedules may be deleted, so
+// their details are nullable.
+const fields = `n.id, n.schedule_id AS "scheduleId", n.vela_request_id AS "velaRequestId", n.status, n.result,
+  n.created_at AS "createdAt", n.read_at AS "readAt",
+  r.aggregate_id AS "aggregateId", s.cron AS "scheduleCron", s.timezone AS "scheduleTimezone",
+  s.prompt AS "schedulePrompt"`;
 const retention = "interval '2160 hours'";
 const cleanupBatch = 500;
-
-function notificationPage(params) {
-  const limit = params.get('limit') ?? '50';
-  const cursor = params.get('cursor');
-  if ([...params.keys()].some((key) => !['limit', 'cursor'].includes(key) || params.getAll(key).length !== 1)) {
-    throw new HttpError(400, 'unexpected query parameters');
-  }
-  if (!/^(?:[1-9][0-9]?|100)$/.test(limit)) throw new HttpError(400, 'invalid notification limit');
-  if (cursor === null) return { limit: Number(limit) };
-  // Retain PostgreSQL microseconds so rows in the same JavaScript millisecond stay reachable.
-  const match = /^[A-Za-z0-9_-]{86}$/.test(cursor) &&
-    /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)\/(.+)$/.exec(Buffer.from(cursor, 'base64url').toString());
-  if (match) {
-    const [, createdAt, id] = match;
-    const millis = `${createdAt.slice(0, 23)}Z`;
-    const ms = Date.parse(millis);
-    if (uuidPattern.test(id) && createdAt.slice(0, 4) !== '0000' && Number.isFinite(ms) &&
-        new Date(ms).toISOString() === millis && Buffer.from(match[0]).toString('base64url') === cursor) {
-      return { limit: Number(limit), boundary: [createdAt, id] };
-    }
-  }
-  throw new HttpError(400, 'invalid notification cursor');
-}
+const readInput = z.strictObject({ read: z.boolean().optional() });
 
 async function verifiedEvent(req, secret) {
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
@@ -134,13 +119,16 @@ export function callbackRoute(pool, { tenantId, agentId, callbackSecret }, vela)
 export function notificationRoutes(pool, options) {
   return async (req, res, url, user, assertEmpty) => {
     if (req.method === 'GET' && url.pathname === '/api/notifications') {
-      const { limit, boundary } = notificationPage(url.searchParams);
+      const { limit, boundary } = pageParams(url.searchParams);
       const rows = await withOwner(pool, options, user, async (db, owner) => {
         const { rows } = await db.query(`SELECT ${fields},
-          to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "cursorTime"
-          FROM personal_agent.notifications WHERE owner = $1
-          ${boundary ? 'AND (created_at, id) < ($3::timestamptz, $4::uuid)' : ''}
-          ORDER BY created_at DESC, id DESC LIMIT $2`, [owner, limit + 1, ...(boundary ?? [])]);
+          to_char(n.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "cursorTime"
+          FROM personal_agent.notifications n
+          LEFT JOIN personal_agent.schedule_runs r ON r.schedule_id = n.schedule_id AND r.vela_id = n.vela_request_id
+          LEFT JOIN personal_agent.schedules s ON s.id = n.schedule_id
+          WHERE n.owner = $1
+          ${boundary ? 'AND (n.created_at, n.id) < ($3::timestamptz, $4::uuid)' : ''}
+          ORDER BY n.created_at DESC, n.id DESC LIMIT $2`, [owner, limit + 1, ...(boundary ?? [])]);
         return rows;
       });
       const page = rows.slice(0, limit);
@@ -151,10 +139,15 @@ export function notificationRoutes(pool, options) {
     }
     const id = /^\/api\/notifications\/([^/]+)\/read$/.exec(url.pathname)?.[1];
     if (req.method !== 'POST' || !id || !uuidPattern.test(id)) return false;
-    await assertEmpty(req);
+    const input = req.headers['transfer-encoding'] || Number(req.headers['content-length']) > 0
+      ? parse(readInput, await readJson(req, 1024)) : {};
     const notification = await withOwner(pool, options, user, async (db) => {
-      const { rows: [item] } = await db.query(`UPDATE personal_agent.notifications
-        SET read_at = COALESCE(read_at, clock_timestamp()) WHERE id = $1 RETURNING ${fields}`, [id]);
+      const { rows: [item] } = await db.query(`UPDATE personal_agent.notifications n
+        SET read_at = CASE WHEN $2 THEN COALESCE(read_at, clock_timestamp()) ELSE NULL END
+        FROM personal_agent.schedule_runs r
+        LEFT JOIN personal_agent.schedules s ON s.id = r.schedule_id
+        WHERE n.id = $1 AND r.schedule_id = n.schedule_id AND r.vela_id = n.vela_request_id
+        RETURNING ${fields}`, [id, input.read ?? true]);
       if (!item) throw new HttpError(404, 'notification not found');
       return item;
     });

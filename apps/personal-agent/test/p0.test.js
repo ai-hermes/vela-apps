@@ -555,6 +555,10 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
         assert.equal(notification.status, 'completed');
         assert.deepEqual(notification.result, a.answer);
         assert.equal(notification.readAt, null);
+        assert.equal(notification.aggregateId, current.aggregateId);
+        assert.equal(notification.scheduleCron, '0 0 1 1 *');
+        assert.equal(notification.scheduleTimezone, 'UTC');
+        assert.equal(notification.schedulePrompt, alicePrompt);
         assert.deepEqual(await list(bob), []);
         const readPath = `notifications/${notification.id}/read`;
         await expect(api(worker, bob, readPath, 'POST'), 404);
@@ -584,6 +588,10 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
         assert.deepEqual(bobNotification.result, b.failure);
         assert.deepEqual(await list(alice), [read]);
         await expect(api(worker, alice, `notifications/${bobNotification.id}/read`, 'POST'), 404);
+        const { notification: unread } = await (await expect(api(worker, alice, readPath, 'POST', { read: false }), 200)).json();
+        assert.equal(unread.readAt, null);
+        const { notification: reread } = await (await expect(api(worker, alice, readPath, 'POST'), 200)).json();
+        assert.ok(reread.readAt);
 
         await withOwner(pool, { tenantId, agentId }, { issuer: idp.provider, subject: 'alice' }, (db) =>
           db.query("UPDATE personal_agent.notifications SET created_at = now() - interval '91 days' WHERE id = $1", [read.id]));

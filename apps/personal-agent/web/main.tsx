@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, ApiError, authSession, createWriter, message, replacementSession, sessionPath, sessionWasRotated, submitPrompt,
   type AgentRequest, type PendingSubmission, type RequestPage, type Session, type Writer } from './api';
+import { NotificationsView } from './NotificationsView';
 import { RequestCard } from './RequestList';
 import './styles.css';
 
@@ -127,7 +128,7 @@ function Composer({ session, write, pending, setPending, onRequest, onRotate, on
   </>;
 }
 
-function History({ current }: { current: Session }) {
+function History({ current, target }: { current: Session; target?: string }) {
   const [sessions, setSessions] = useState<Session[]>();
   const [selected, setSelected] = useState<Session>();
   const [problem, setProblem] = useState('');
@@ -137,10 +138,10 @@ function History({ current }: { current: Session }) {
     try {
       const { sessions } = await api<{ sessions: Session[] }>('/api/sessions');
       setSessions(sessions);
-      setSelected(sessions.find(({ aggregateId }) => aggregateId === current.aggregateId) ?? sessions[0]);
+      setSelected(sessions.find(({ aggregateId }) => aggregateId === (target ?? current.aggregateId)) ?? sessions[0]);
     } catch (error) { setProblem(message(error)); }
   }
-  useEffect(() => { void load(); }, [current.aggregateId]);
+  useEffect(() => { void load(); }, [current.aggregateId, target]);
 
   return <>
     <h1 className="mb-5">Session history</h1>
@@ -160,10 +161,14 @@ function History({ current }: { current: Session }) {
   </>;
 }
 
+type Tab = 'conversation' | 'history' | 'notifications';
+
 function Workspace({ write, initial }: { write: Writer; initial: Session }) {
   const [session, setSession] = useState(initial);
   const [pending, setPending] = useState<PendingSubmission>();
-  const [history, setHistory] = useState(false);
+  const [tab, setTab] = useState<Tab>('conversation');
+  const [targetSession, setTargetSession] = useState<string>();
+  const show = (next: Tab) => () => { setTab(next); setTargetSession(undefined); };
   const [signingOut, setSigningOut] = useState(false);
   const [problem, setProblem] = useState('');
   const [sessionNotice, setSessionNotice] = useState('');
@@ -195,15 +200,18 @@ function Workspace({ write, initial }: { write: Writer; initial: Session }) {
       {problem && <p role="alert" className="mb-3">{problem}</p>}
       {sessionNotice && <p role="status" className="mb-3">{sessionNotice}</p>}
       <nav aria-label="Workspace" className="mb-6 flex flex-wrap gap-2">
-        <button aria-pressed={!history} onClick={() => setHistory(false)}>Conversation</button>
-        <button aria-pressed={history} onClick={() => setHistory(true)}>History</button>
+        <button aria-pressed={tab === 'conversation'} onClick={show('conversation')}>Conversation</button>
+        <button aria-pressed={tab === 'history'} onClick={show('history')}>History</button>
+        <button aria-pressed={tab === 'notifications'} onClick={show('notifications')}>Notifications</button>
       </nav>
-      <div hidden={history}>
+      <div hidden={tab !== 'conversation'}>
         <Conversation key={session.aggregateId} session={session} composer={(onRequest) =>
           <Composer session={session} write={write} pending={pending} setPending={setPending} onRequest={onRequest}
             onRotate={(replacement) => { setSession(replacement); setSessionNotice(''); }} onStaleSession={refreshCurrent} />} />
       </div>
-      {history && <History current={session} />}
+      {tab === 'history' && <History current={session} target={targetSession} />}
+      {tab === 'notifications' && <NotificationsView write={write}
+        onOpenSession={(aggregateId) => { setTargetSession(aggregateId); setTab('history'); }} />}
     </main>
   </>;
 }
