@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createWriter, replacementSession, sessionWasRotated, submitPrompt } from './api.ts';
+import { createWriter, listNotifications, markNotification, replacementSession, sessionWasRotated, submitPrompt } from './api.ts';
 
 const original = { aggregateId: 'personal-original', retiredAt: null };
 const replacement = { aggregateId: 'personal-replacement', retiredAt: null };
@@ -89,4 +89,55 @@ test('CSRF recovery stops when the token is unchanged or the retried write still
   const write = createWriter('old');
   await assert.rejects(submitPrompt(write, submission), { status: 403, message: csrfError });
   await assert.rejects(submitPrompt(write, submission), { status: 403, message: csrfError });
+});
+
+const notification = {
+  id: '6de1f153-5e1a-43b2-a842-16775233319a', scheduleId: 'schedule-id', velaRequestId: 'vela-id',
+  status: 'completed', result: { text: 'done' }, createdAt: '2027-01-01T00:00:00Z', readAt: null,
+  aggregateId: 'personal-session', scheduleCron: '0 9 * * *', scheduleTimezone: 'UTC', schedulePrompt: 'daily',
+};
+const readPath = `/api/notifications/${notification.id}/read`;
+const read = { ...notification, readAt: '2027-01-01T01:00:00Z' };
+const page = (key, items, nextCursor = null) => ({ [key]: items, nextCursor });
+const get = (path, reply) => ({ path, reply });
+const writeStep = (path, token, body, reply) => ({ path, token, body, reply });
+const cursorPath = (base, value) => value ? `${base}?${new URLSearchParams({ cursor: value })}` : base;
+const notificationsPath = (value) => cursorPath('/api/notifications', value);
+
+function mockWrite(t, steps) {
+  const fetch = t.mock.method(globalThis, 'fetch', async (path, options) => {
+    const step = steps.shift();
+    assert.ok(step, `Unexpected fetch to ${path}`);
+    assert.equal(path, step.path);
+    assert.equal(options?.method, step.token ? 'POST' : undefined);
+    assert.equal(options?.headers?.['X-CSRF-Token'], step.token);
+    assert.equal(options?.body, step.body && JSON.stringify(step.body));
+    return step.reply();
+  });
+  t.after(() => {
+    fetch.mock.restore();
+    assert.equal(steps.length, 0, 'Every expected fetch should occur');
+  });
+}
+
+test('notifications client lists pages and toggles read state', async (t) => {
+  mockWrite(t, [
+    get(notificationsPath(), () => response(page('notifications', [notification], 'next'))),
+    get(notificationsPath('next'), () => response(page('notifications', []))),
+    writeStep(readPath, 't', { read: false }, () => response({ notification: { ...notification, readAt: null } })),
+    writeStep(readPath, 't', { read: true }, () => response({ notification: read })),
+  ]);
+  assert.equal((await listNotifications()).notifications[0].id, notification.id);
+  assert.deepEqual(await listNotifications('next'), page('notifications', []));
+  assert.equal((await markNotification(createWriter('t'), notification.id, false)).notification.readAt, null);
+  assert.deepEqual((await markNotification(createWriter('t'), notification.id, true)).notification, read);
+});
+
+test('a notification write retries a CSRF refresh with the same read intent', async (t) => {
+  mockWrite(t, [
+    writeStep(readPath, 'old', { read: true }, () => response({ error: csrfError }, 403)),
+    sessionToken('fresh'), sessionList(original),
+    writeStep(readPath, 'fresh', { read: true }, () => response({ notification: read })),
+  ]);
+  assert.deepEqual((await markNotification(createWriter('old'), notification.id, true)).notification, read);
 });

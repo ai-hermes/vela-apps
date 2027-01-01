@@ -13,6 +13,20 @@ export type AgentRequest = {
 export type RequestPage = { items: AgentRequest[]; nextCursor: string | null };
 export type Submission = { requestId: string; prompt: string };
 export type PendingSubmission = { session: Session; body: Submission };
+export type Notification = {
+  id: string;
+  scheduleId: string;
+  velaRequestId: string;
+  status: 'completed' | 'failed';
+  result: { text?: string; kind?: string; reason?: string } | null;
+  createdAt: string;
+  readAt: string | null;
+  aggregateId: string | null;
+  scheduleCron: string | null;
+  scheduleTimezone: string | null;
+  schedulePrompt: string | null;
+};
+export type NotificationPage = { notifications: Notification[]; nextCursor: string | null };
 
 export class ApiError extends Error {
   readonly status: number;
@@ -23,13 +37,12 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, write?: { csrfToken: string; body?: Submission }): Promise<T> {
+export async function api<T>(path: string, write?: { csrfToken: string; body?: unknown }): Promise<T> {
   const response = await fetch(path, write && {
     method: 'POST',
-    headers: {
-      'X-CSRF-Token': write.csrfToken,
-      ...(write.body && { 'Content-Type': 'application/json' }),
-    },
+    headers: write.body === undefined
+      ? { 'X-CSRF-Token': write.csrfToken }
+      : { 'X-CSRF-Token': write.csrfToken, 'Content-Type': 'application/json' },
     body: JSON.stringify(write.body),
   });
   if (!response.ok) {
@@ -45,7 +58,7 @@ const accountChanged = () =>
   new ApiError(403, 'The signed-in account changed. Sign back into the original account in another tab to continue.');
 
 export function createWriter(csrfToken: string) {
-  return async function write<T>(path: string, options?: { session: Session; body?: Submission }): Promise<T> {
+  return async function write<T>(path: string, options?: { session?: Session; body?: unknown }): Promise<T> {
     const sentToken = csrfToken;
     try {
       return await api<T>(path, { csrfToken: sentToken, body: options?.body });
@@ -58,7 +71,8 @@ export function createWriter(csrfToken: string) {
       if (options) {
         // Session IDs are scoped to their owner and remain in history after rotation.
         const { sessions } = await sessionsForLogin();
-        if (!sessions.some(({ aggregateId }) => aggregateId === options.session.aggregateId)) {
+        const sessionId = options.session?.aggregateId;
+        if (sessionId && !sessions.some(({ aggregateId }) => aggregateId === sessionId)) {
           throw accountChanged();
         }
       }
@@ -88,3 +102,8 @@ export const submitPrompt = (write: Writer, submission: PendingSubmission) =>
   write<{ request: AgentRequest }>(`${sessionPath(submission.session)}/requests`, submission);
 export const requestDetail = (id: string) => api<{ request: AgentRequest }>(`/api/requests/${id}`);
 export const message = (error: unknown) => error instanceof ApiError ? error.message : 'Could not reach Personal Agent. Try again.';
+
+export const listNotifications = (cursor?: string | null) =>
+  api<NotificationPage>(cursor ? `/api/notifications?${new URLSearchParams({ cursor })}` : '/api/notifications');
+export const markNotification = (write: Writer, id: string, read: boolean) =>
+  write<{ notification: Notification }>(`/api/notifications/${id}/read`, { body: { read } });
