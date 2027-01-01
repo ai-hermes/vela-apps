@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { message, type Writer } from './api';
 import { askDelete, cancelDelete, confirmDelete, idleConfirmation, type DeleteConfirmation } from './deleteConfirm';
 import { date } from './format';
-import { emptyView, loadView, startView, type MemoryView } from './memories';
+import { applyPage, emptyView, loadPage, startView, type MemoryView } from './memories';
 
 export function MemoriesView({ write }: { write: Writer }) {
   const [query, setQuery] = useState('');
@@ -20,7 +20,8 @@ export function MemoriesView({ write }: { write: Writer }) {
     setBusy(true);
     setProblem('');
     try {
-      setView(await loadView(base, cursor));
+      const loaded = await loadPage(base, cursor);
+      setView((previous) => applyPage(previous, loaded));
       setLoaded(true);
     } catch (error) { setProblem(message(error)); }
     finally { setBusy(false); }
