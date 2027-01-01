@@ -307,8 +307,8 @@ func TestPostgresStoreBridgeIdempotency(t *testing.T) {
 	if _, err := rem(scope, "pg-b3-"+suffix, "other", "bk-1", "h2", now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expected conflict, got %v", err)
 	}
-	for _, sc := range other {
-		if res, err := rem(sc, "pg-bo-"+suffix, "other", "bk-1", "h1", now); err != nil || res.Deduped || res.Entry.ID == first.Entry.ID {
+	for i, sc := range other {
+		if res, err := rem(sc, fmt.Sprintf("pg-bo-%d-%s", i, suffix), "other", "bk-1", "h1", now); err != nil || res.Deduped || res.Entry.ID == first.Entry.ID {
 			t.Fatalf("cross-partition %+v collision: %+v err=%v", sc, res, err)
 		}
 	}
