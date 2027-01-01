@@ -149,7 +149,7 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
     }
   });
 
-  await t.test('signed tool cards authorize the current owner and serialize clicks per pending input', async () => {
+  await t.test('signed tool cards authorize the current owner and serialize clicks per pending input', async t => {
     const id = randomUUID();
     await dm({ event: id, id });
     await work();
@@ -207,6 +207,53 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
       { id: request.id, body: { idempotencyKey: approve.business_id, target: 'pi_1', kind: 'approve', payload: {} } },
       { id: request.id, body: { idempotencyKey: deny.business_id, target: 'pi_3', kind: 'reject', payload: {} } },
     ]);
+    const latestApprove = () => JSON.parse(sends.at(-1).content).body.elements[1].behaviors[0].value;
+    await t.test('reopened wait gets a new card and key while old clicks remain inert', async () => {
+      const count = sends.length;
+      pending.lastRejection = 'runtime rejected the input';
+      await poll();
+      await poll();
+      assert.equal(sends.length, count + 1);
+      const retry = latestApprove();
+      assert.notEqual(retry.business_id, approve.business_id);
+      assert.equal(await click(approve), 200);
+      assert.equal(await click(retry), 200);
+      assert.equal(await click(retry), 200);
+      assert.equal(inputs.length, 3);
+      assert.equal(inputs.at(-1).body.target, pending.id);
+      assert.equal(inputs.at(-1).body.idempotencyKey, retry.business_id);
+    });
+
+    await t.test('permanent input rejection commits and offers a fresh attempt', async () => {
+      request.pendingInputs.push({ kind: 'tool_approval', id: 'pi_4', name: 'write' });
+      await poll();
+      const first = latestApprove();
+      const count = sends.length;
+      const original = vela.input;
+      let attempts = 0;
+      vela.input = async () => {
+        attempts++;
+        throw new VelaError(403, 'denied by policy', 'vela_http_403');
+      };
+      try {
+        assert.equal(await click(first), 200);
+        assert.equal(await click(first), 200);
+        assert.equal(attempts, 1);
+      } finally {
+        vela.input = original;
+      }
+      await poll();
+      await poll();
+      assert.equal(sends.length, count + 1);
+      const retry = latestApprove();
+      assert.notEqual(retry.business_id, first.business_id);
+      assert.equal(await click(first), 200);
+      assert.equal(await click(retry), 200);
+      assert.equal(inputs.length, 4);
+      assert.equal(inputs.at(-1).body.target, 'pi_4');
+      assert.equal(inputs.at(-1).body.idempotencyKey, retry.business_id);
+    });
+
     request.status = 'completed';
     await poll();
     assert.equal(JSON.parse(sends.at(-1).content).text, 'hello');

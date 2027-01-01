@@ -224,6 +224,13 @@ CREATE TABLE IF NOT EXISTS personal_agent.feishu_approvals (
   vela_id uuid NOT NULL,
   target text NOT NULL,
   sent boolean NOT NULL DEFAULT false,
-  decision text CHECK (decision IN ('approve', 'reject')),
-  UNIQUE (vela_id, target)
+  decision text CHECK (decision IN ('approve', 'reject'))
 );
+
+ALTER TABLE personal_agent.feishu_approvals
+  ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS wait_state text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS rejection_status integer,
+  DROP CONSTRAINT IF EXISTS feishu_approvals_vela_id_target_key;
+CREATE UNIQUE INDEX IF NOT EXISTS feishu_approval_attempt
+  ON personal_agent.feishu_approvals (vela_id, target, attempt);
