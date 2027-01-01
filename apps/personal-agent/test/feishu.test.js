@@ -7,7 +7,7 @@ import { createVela, VelaError } from '../src/vela.js';
 import { Pool } from 'pg';
 import { configureFeishu, deliveryWorker, feishuRoute } from '../src/feishu.js';
 import { callbackPath, callbackRoute } from '../src/notifications.js';
-import { withOwner } from '../src/scheduler.js';
+import { scheduleTransaction, withOwner } from '../src/scheduler.js';
 import { createSessions, migrate } from '../src/store.js';
 
 test('signed Feishu DMs share web sessions and scheduled results', async t => {
@@ -105,9 +105,9 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
   assert.equal(sends[1].receive_id, 'ou_a');
 
   const run = randomUUID();
-  await pool.query(`INSERT INTO personal_agent.schedule_runs
+  await scheduleTransaction(pool, db => db.query(`INSERT INTO personal_agent.schedule_runs
     (schedule_id, scheduled_at, tenant_id, agent_id, aggregate_id, request_id, prompt, callback_url)
-    VALUES ($1, now(), $2, $3, $4, $5, 'brief', 'test')`, [randomUUID(), tenantId, agentId, aggregateId, run]);
+    VALUES ($1, now(), $2, $3, $4, $5, 'brief', 'test')`, [randomUUID(), tenantId, agentId, aggregateId, run]));
   const scheduled = { tenantId, agentId, aggregateId, id: randomUUID(), requestId: aggregateId + ':' + run };
   requests.set(scheduled.id, { ...scheduled, status: 'completed', answer: { text: 'briefing' } });
   const event = 'request.completed';
@@ -310,9 +310,9 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
 
   await t.test('scheduled waits send one card and leave the final notification to the callback', async () => {
     const runId = randomUUID();
-    await pool.query(`INSERT INTO personal_agent.schedule_runs
+    await scheduleTransaction(pool, db => db.query(`INSERT INTO personal_agent.schedule_runs
       (schedule_id, scheduled_at, tenant_id, agent_id, aggregate_id, request_id, prompt, callback_url)
-      VALUES ($1, now(), $2, $3, $4, $5, 'brief', 'test')`, [randomUUID(), tenantId, agentId, aggregateId, runId]);
+      VALUES ($1, now(), $2, $3, $4, $5, 'brief', 'test')`, [randomUUID(), tenantId, agentId, aggregateId, runId]));
     const request = { ...scheduled, id: randomUUID(), requestId: aggregateId + ':' + runId,
       status: 'admitted', waiting: true, pendingInputs: [{ kind: 'tool_approval', id: 'pi_1', name: 'post' }] };
     requests.set(request.id, request);
