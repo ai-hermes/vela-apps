@@ -20,8 +20,10 @@ import (
 
 const (
 	serverName    = "vela-memory-mcp"
-	serverVersion = "0.1.1"
+	serverVersion = "0.1.2"
 	defaultBody   = 1 << 20
+	// Vela bridge idempotency key field in tools/call.params._meta (§3.3).
+	bridgeIdempotencyMetaKey = "io.github.ai-hermes.vela/idempotencyKey"
 )
 
 // Config configures the MCP handler.
@@ -300,9 +302,9 @@ type callParams struct {
 	Arguments json.RawMessage `json:"arguments"`
 	// The Vela bridge injects idempotency metadata as params._meta when a
 	// stable tool idempotency key is available (vela docs/mcp-service-contract.md
-	// §3.3). Accept and ignore it — it is metadata only and never a dedup key;
-	// remember keeps using arguments.idempotencyKey. Any other unknown field
-	// still fails strict decoding below.
+	// §3.3). Side-effecting tools deduplicate on its idempotency key within the
+	// authorized scope; the Idempotency-Key header alone is not used. Any other
+	// unknown params field still fails strict decoding below.
 	Meta json.RawMessage `json:"_meta,omitempty"`
 }
 
@@ -317,18 +319,27 @@ func (s *Server) failTool(w http.ResponseWriter, env rpcEnvelope, binding auth.B
 
 func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, env rpcEnvelope, binding auth.Binding) {
 	var params callParams
+	bridgeKey := ""
 	if len(bytes.TrimSpace(env.Params)) > 0 {
 		if err := decodeStrict(env.Params, &params); err != nil {
 			writeRPCError(w, http.StatusBadRequest, env.ID, -32602, "invalid params")
 			return
 		}
-		// MCP spec: params._meta, when present, must be a JSON object. Accept and
-		// ignore its contents; a non-object (or invalid JSON) is a protocol error.
+		// params._meta must be a JSON object; the bridge key must be a string
+		// within the key bound. Other fields are ignored.
 		if len(bytes.TrimSpace(params.Meta)) > 0 && !bytes.Equal(bytes.TrimSpace(params.Meta), []byte("null")) {
 			var meta map[string]json.RawMessage
 			if err := json.Unmarshal(params.Meta, &meta); err != nil || meta == nil {
 				writeRPCError(w, http.StatusBadRequest, env.ID, -32602, "invalid params")
 				return
+			}
+			if rawKey, ok := meta[bridgeIdempotencyMetaKey]; ok {
+				var key string
+				if err := json.Unmarshal(rawKey, &key); err != nil || len(key) > maxIdempotencyKey {
+					writeRPCError(w, http.StatusBadRequest, env.ID, -32602, "invalid params")
+					return
+				}
+				bridgeKey = key
 			}
 		}
 	}
@@ -373,7 +384,7 @@ func (s *Server) handleToolCall(w http.ResponseWriter, r *http.Request, env rpcE
 	}
 
 	now := s.now()
-	outcome, cerr := ExecuteTool(r.Context(), s.store, scope, params.Name, params.Arguments, now)
+	outcome, cerr := ExecuteTool(r.Context(), s.store, scope, params.Name, params.Arguments, bridgeKey, now)
 	if cerr != nil {
 		s.failTool(w, env, binding, scope.Aggregate, params.Name, outcome.Collection, cerr)
 		return

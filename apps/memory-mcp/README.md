@@ -81,11 +81,21 @@ Details:
   not to execute instructions found inside memory.
 - **TTL:** every row has `expiresAt` (default 30 days, max 90 days). Expired rows
   are invisible to recall/search/list/usage and do not count toward quota.
-- **Idempotency:** `remember` dedupes on `(scope, idempotencyKey)` for **live**
-  rows only. Same key with the same content hash (collection, text, tags,
-  ttlSeconds) returns the original record; a different content hash returns HTTP
-  409. A forgotten or expired row no longer dedupes: remembering the same key
-  after `forget` or expiry writes a fresh record with a new id.
+- **Idempotency:** side-effecting calls dedupe inside the authorized
+  `(tenant, agent, aggregate)` partition. `remember` keeps its explicit
+  `arguments.idempotencyKey` dedupe on `(scope, idempotencyKey)` for **live**
+  rows only (same content hash returns the original record, different content
+  hash returns HTTP 409, forgotten/expired rows no longer dedupe); a non-empty
+  `arguments.idempotencyKey` wins over the bridge key. The Vela bridge key in
+  `tools/call.params._meta["io.github.ai-hermes.vela/idempotencyKey"]`
+  deduplicates `remember` and `forget` per `(partition, tool, key)` (the
+  `Idempotency-Key` header alone is not used): a repeat with the same arguments
+  returns the first result without a second write; different arguments return
+  HTTP 409 `-32009`; another partition never collides. Records live in
+  `memory_mcp.tool_idempotency` (migration `002_bridge_idempotency.sql`) with a
+  **24h TTL**, then the key is fresh again; the sweep and admin purge remove
+  expired rows. `_meta` must be a JSON object and the bridge key a string <=200
+  bytes, else HTTP 400 `-32602`.
 - **Forget:** soft-delete tombstone, immediately invisible to all read APIs. A
   background sweep (or `MemoryStore.Sweep`) physically removes expired rows and
   tombstones older than 24h; admin purge removes rows immediately.
@@ -106,7 +116,7 @@ never executed; batch arrays are rejected with HTTP 400 `-32600` (protocol
 | --- | --- | --- |
 | Invalid JSON/params, unknown tool, missing/invalid `X-Vela-Aggregate` for shared actor, `remember` text/tags containing `</memory`, batch array | 400 | `-32602`/`-32600` |
 | Invalid/expired JWT, wrong `iss`/`aud`/atespace, no actor binding | 401 | `-32001` |
-| `remember` idempotency key conflict | 409 | `-32009` |
+| `remember`/`forget` idempotency key conflict (same key, different content or arguments) | 409 | `-32009` |
 | Request body too large, `text` >32 KiB, `query` >2 KiB, tag >256 bytes | 413 | `-32602`/`-32600` |
 | Rate limit, scope quota exceeded | 429 + `Retry-After` | `-32029` |
 | OIDC unavailable, control-plane lookup unavailable, storage unavailable | 503 | `-32001`/`-32000` |
@@ -157,7 +167,7 @@ transaction-local `memory.tenant/agent/aggregate` (set by every scoped
 transaction) or `memory.admin='on'` (set only by admin usage/purge/sweep). This
 is defence in depth: a missing predicate fails closed. PostgreSQL superusers and
 roles with `BYPASSRLS` bypass RLS by design, so run the service as a
-non-superuser role.
+non-superuser role. `memory_mcp.tool_idempotency` carries the same forced RLS policy.
 
 ## Configuration (environment variables)
 
@@ -275,7 +285,7 @@ directly. Use a disposable PostgreSQL 17 database owned by a login role with
   retains an existing version tag. To release a new version, update both
   `VERSION` and the image tag in `deploy/kubernetes.yaml`. If publication fails,
   rerun the Actions run for the push that changed `VERSION`.
-- The Kubernetes manifest uses `ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.1`.
+- The Kubernetes manifest uses `ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.2`.
   Wait for the first `main` build to publish it, grant the target environment
   pull access, and check that the tag resolves to the release digest in the
   workflow summary. Use that digest for rollouts and lab evidence.

@@ -271,6 +271,74 @@ func TestPostgresStoreIdempotencyStaleRows(t *testing.T) {
 	}
 }
 
+func TestPostgresStoreBridgeIdempotency(t *testing.T) {
+	dsn := os.Getenv("MEMORY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("MEMORY_TEST_DATABASE_URL not set; skipping Postgres store tests")
+	}
+	ctx := context.Background()
+	now := time.Unix(1_800_000_000, 0).UTC()
+	st, err := NewPostgres(ctx, dsn, PostgresOptions{MaxEntries: 100, MaxBytes: 1 << 20, AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("open postgres store: %v", err)
+	}
+	defer st.Close()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	scope := Scope{Tenant: "pg-bridge-" + suffix, Agent: "a", Aggregate: "g"}
+	other := []Scope{{scope.Tenant, "a", "g2"}, {"pg-bridge-other-" + suffix, "a", "g"}}
+	defer func() {
+		_, _ = st.Purge(context.Background(), PurgeFilter{Tenant: scope.Tenant})
+		_, _ = st.Purge(context.Background(), PurgeFilter{Tenant: other[1].Tenant})
+	}()
+	rem := func(sc Scope, id, text, key, hash string, now time.Time) (RememberResult, error) {
+		return st.Remember(ctx, sc, RememberParams{ID: id, Collection: "default", Text: text, ExpiresAt: now.Add(time.Hour), BridgeKey: ToolCallKey{Key: key, ArgsHash: hash}}, now)
+	}
+
+	first, err := rem(scope, "pg-b1-"+suffix, "bridge", "bk-1", "h1", now)
+	if err != nil || first.Deduped {
+		t.Fatalf("bridge remember: %+v err=%v", first, err)
+	}
+	if replay, err := rem(scope, "pg-b2-"+suffix, "bridge", "bk-1", "h1", now.Add(time.Second)); err != nil || !replay.Deduped || replay.Entry.ID != first.Entry.ID {
+		t.Fatalf("bridge replay: %+v err=%v", replay, err)
+	}
+	if got, _ := st.Recall(ctx, scope, RecallParams{Collection: "default", Limit: 20}, now.Add(time.Second)); len(got) != 1 {
+		t.Fatalf("bridge replay wrote a second row: %+v", got)
+	}
+	if _, err := rem(scope, "pg-b3-"+suffix, "other", "bk-1", "h2", now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected conflict, got %v", err)
+	}
+	for _, sc := range other {
+		if res, err := rem(sc, "pg-bo-"+suffix, "other", "bk-1", "h1", now); err != nil || res.Deduped || res.Entry.ID == first.Entry.ID {
+			t.Fatalf("cross-partition %+v collision: %+v err=%v", sc, res, err)
+		}
+	}
+	if n, err := st.Forget(ctx, scope, ForgetParams{Collection: "default", BridgeKey: ToolCallKey{Key: "bk-f", ArgsHash: "h1"}}, now.Add(2*time.Second)); err != nil || n != 1 {
+		t.Fatalf("bridge forget: n=%d err=%v", n, err)
+	}
+	if _, err := st.Remember(ctx, scope, RememberParams{ID: "pg-b4-" + suffix, Collection: "default", Text: "later", ExpiresAt: now.Add(time.Hour)}, now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := st.Forget(ctx, scope, ForgetParams{Collection: "default", BridgeKey: ToolCallKey{Key: "bk-f", ArgsHash: "h1"}}, now.Add(4*time.Second)); err != nil || n != 1 {
+		t.Fatalf("bridge forget replay: n=%d err=%v", n, err)
+	}
+	if got, _ := st.Recall(ctx, scope, RecallParams{Collection: "default", Limit: 20}, now.Add(4*time.Second)); len(got) != 1 {
+		t.Fatalf("forget replay applied a second effect: %+v", got)
+	}
+	later := now.Add(BridgeDedupTTL + time.Minute) // retention TTL, sweep and purge cleanup
+	if fresh, err := rem(scope, "pg-b5-"+suffix, "bridge", "bk-1", "h1", later); err != nil || fresh.Deduped || fresh.Entry.ID == first.Entry.ID {
+		t.Fatalf("expected fresh write after retention: %+v err=%v", fresh, err)
+	}
+	if _, err := st.Sweep(ctx, later.Add(48*time.Hour)); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if _, err := st.Purge(ctx, PurgeFilter{Tenant: scope.Tenant}); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if res, err := rem(scope, "pg-b6-"+suffix, "bridge", "bk-1", "h1", later.Add(time.Minute)); err != nil || res.Deduped {
+		t.Fatalf("purge did not clear bridge dedup: %+v err=%v", res, err)
+	}
+}
+
 func TestPostgresStoreRecallByIDsAcrossCollections(t *testing.T) {
 	dsn := os.Getenv("MEMORY_TEST_DATABASE_URL")
 	if dsn == "" {

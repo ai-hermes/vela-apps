@@ -68,7 +68,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: memory-mcp
-          image: ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.1
+          image: ghcr.io/ai-hermes/vela-apps/memory-mcp:0.1.2
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:

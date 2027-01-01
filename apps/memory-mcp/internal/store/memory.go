@@ -22,9 +22,32 @@ type memEntry struct {
 	contentHash    string
 }
 
+type memBridge struct {
+	argsHash  string
+	entry     Entry // remember replay result
+	deleted   int64 // forget replay result
+	expiresAt time.Time
+}
+
 type memScope struct {
 	entries map[string]*memEntry
-	idem    map[string]string // idempotency key -> entry id
+	idem    map[string]string    // idempotency key -> entry id
+	bridge  map[string]memBridge // tool + "\x00" + bridge key -> claim
+}
+
+func bridgeKey(tool, key string) string { return tool + "\x00" + key }
+
+// bridgeClaim looks up a live bridge idempotency claim; ok is false when the
+// key is unknown or expired, and different arguments return ErrConflict.
+func (sc *memScope) bridgeClaim(tool string, key ToolCallKey, now time.Time) (*memBridge, bool, error) {
+	claim, found := sc.bridge[bridgeKey(tool, key.Key)]
+	if !found || !claim.expiresAt.After(now) {
+		return nil, false, nil
+	}
+	if claim.argsHash != key.ArgsHash {
+		return nil, false, ErrConflict
+	}
+	return &claim, true, nil
 }
 
 // MemoryStore is a concurrency-safe embedded implementation for local runs and
@@ -58,7 +81,11 @@ func NewMemoryStore(maxEntries, maxBytes int64) *MemoryStore {
 func (m *MemoryStore) getScope(scope Scope) *memScope {
 	sc := m.scopes[scope]
 	if sc == nil {
-		sc = &memScope{entries: make(map[string]*memEntry), idem: make(map[string]string)}
+		sc = &memScope{
+			entries: make(map[string]*memEntry),
+			idem:    make(map[string]string),
+			bridge:  make(map[string]memBridge),
+		}
 		m.scopes[scope] = sc
 	}
 	return sc
@@ -72,6 +99,16 @@ func (m *MemoryStore) Remember(_ context.Context, scope Scope, p RememberParams,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sc := m.getScope(scope)
+
+	if p.BridgeKey.Key != "" {
+		claim, ok, err := sc.bridgeClaim(toolRemember, p.BridgeKey, now)
+		if err != nil {
+			return RememberResult{}, err
+		}
+		if ok {
+			return RememberResult{Entry: cloneEntry(claim.entry), Deduped: true}, nil
+		}
+	}
 
 	if p.IdempotencyKey != "" {
 		if id, ok := sc.idem[p.IdempotencyKey]; ok {
@@ -119,6 +156,9 @@ func (m *MemoryStore) Remember(_ context.Context, scope Scope, p RememberParams,
 	}
 	if p.IdempotencyKey != "" {
 		sc.idem[p.IdempotencyKey] = p.ID
+	}
+	if p.BridgeKey.Key != "" {
+		sc.bridge[bridgeKey(toolRemember, p.BridgeKey.Key)] = memBridge{argsHash: p.BridgeKey.ArgsHash, entry: entry, expiresAt: now.Add(BridgeDedupTTL)}
 	}
 	return RememberResult{Entry: cloneEntry(entry)}, nil
 }
@@ -192,7 +232,19 @@ func (m *MemoryStore) Forget(_ context.Context, scope Scope, p ForgetParams, now
 	defer m.mu.Unlock()
 	sc := m.scopes[scope]
 	if sc == nil {
-		return 0, nil
+		if p.BridgeKey.Key == "" {
+			return 0, nil
+		}
+		sc = m.getScope(scope)
+	}
+	if p.BridgeKey.Key != "" {
+		claim, ok, err := sc.bridgeClaim(toolForget, p.BridgeKey, now)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			return claim.deleted, nil
+		}
 	}
 	idSet := make(map[string]struct{}, len(p.IDs))
 	for _, id := range p.IDs {
@@ -214,6 +266,9 @@ func (m *MemoryStore) Forget(_ context.Context, scope Scope, p ForgetParams, now
 		t := now
 		e.deletedAt = &t
 		deleted++
+	}
+	if p.BridgeKey.Key != "" {
+		sc.bridge[bridgeKey(toolForget, p.BridgeKey.Key)] = memBridge{argsHash: p.BridgeKey.ArgsHash, deleted: deleted, expiresAt: now.Add(BridgeDedupTTL)}
 	}
 	return deleted, nil
 }
@@ -332,6 +387,8 @@ func (m *MemoryStore) Purge(_ context.Context, filter PurgeFilter) (int64, error
 			}
 			deleted++
 		}
+		// Bridge idempotency records are partition-scoped, not collection-scoped.
+		sc.bridge = make(map[string]memBridge)
 		if len(sc.entries) == 0 {
 			delete(m.scopes, scope)
 		}
@@ -357,7 +414,13 @@ func (m *MemoryStore) Sweep(_ context.Context, now time.Time) (int64, error) {
 			}
 			removed++
 		}
-		if len(sc.entries) == 0 {
+		for key, claim := range sc.bridge {
+			if !claim.expiresAt.After(now) {
+				delete(sc.bridge, key)
+				removed++
+			}
+		}
+		if len(sc.entries) == 0 && len(sc.bridge) == 0 {
 			delete(m.scopes, scope)
 		}
 	}

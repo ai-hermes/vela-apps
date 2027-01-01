@@ -249,6 +249,19 @@ func newID() string {
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
+// bridgeArgsHash hashes canonicalized arguments (key-order independent).
+func bridgeArgsHash(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		trimmed = []byte("{}")
+	}
+	var canonical any
+	_ = json.Unmarshal(trimmed, &canonical) // maps marshal with sorted keys
+	payload, _ := json.Marshal(canonical)
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
 func contentHash(collection, text string, tags []string, ttlSeconds int64) string {
 	if tags == nil {
 		tags = []string{}
@@ -301,17 +314,18 @@ type forgetArgs struct {
 	Collection *string  `json:"collection"`
 }
 
-// ExecuteTool validates arguments and runs one MCP tool against the store.
-func ExecuteTool(ctx context.Context, st store.Store, scope store.Scope, name string, rawArgs json.RawMessage, now time.Time) (ToolResult, *CallError) {
+// ExecuteTool validates arguments and runs one MCP tool against the store;
+// bridgeKey is the bridge idempotency key from params._meta (empty when absent).
+func ExecuteTool(ctx context.Context, st store.Store, scope store.Scope, name string, rawArgs json.RawMessage, bridgeKey string, now time.Time) (ToolResult, *CallError) {
 	switch name {
 	case ToolRemember:
-		return execRemember(ctx, st, scope, rawArgs, now)
+		return execRemember(ctx, st, scope, rawArgs, bridgeKey, now)
 	case ToolRecall:
 		return execRecall(ctx, st, scope, rawArgs, now)
 	case ToolSearch:
 		return execSearch(ctx, st, scope, rawArgs, now)
 	case ToolForget:
-		return execForget(ctx, st, scope, rawArgs, now)
+		return execForget(ctx, st, scope, rawArgs, bridgeKey, now)
 	case ToolList:
 		return execList(ctx, st, scope, rawArgs, now)
 	default:
@@ -319,7 +333,7 @@ func ExecuteTool(ctx context.Context, st store.Store, scope store.Scope, name st
 	}
 }
 
-func execRemember(ctx context.Context, st store.Store, scope store.Scope, raw json.RawMessage, now time.Time) (ToolResult, *CallError) {
+func execRemember(ctx context.Context, st store.Store, scope store.Scope, raw json.RawMessage, bridgeKey string, now time.Time) (ToolResult, *CallError) {
 	var args rememberArgs
 	if err := decodeStrict(raw, &args); err != nil {
 		return ToolResult{}, badRequest("invalid arguments: " + err.Error())
@@ -375,6 +389,9 @@ func execRemember(ctx context.Context, st store.Store, scope store.Scope, raw js
 		ExpiresAt:      now.Add(time.Duration(ttl) * time.Second),
 		IdempotencyKey: idemKey,
 		ContentHash:    contentHash(collection, args.Text, tags, ttl),
+	}
+	if idemKey == "" && bridgeKey != "" { // explicit argument wins over _meta
+		p.BridgeKey = store.ToolCallKey{Key: bridgeKey, ArgsHash: bridgeArgsHash(raw)}
 	}
 	res, err := st.Remember(ctx, scope, p, now)
 	if err != nil {
@@ -507,7 +524,7 @@ func execSearch(ctx context.Context, st store.Store, scope store.Scope, raw json
 	return ToolResult{Payload: recallResponse{Untrusted: true, Entries: wrapEntries(entries)}, Collection: collection}, nil
 }
 
-func execForget(ctx context.Context, st store.Store, scope store.Scope, raw json.RawMessage, now time.Time) (ToolResult, *CallError) {
+func execForget(ctx context.Context, st store.Store, scope store.Scope, raw json.RawMessage, bridgeKey string, now time.Time) (ToolResult, *CallError) {
 	var args forgetArgs
 	if err := decodeStrict(raw, &args); err != nil {
 		return ToolResult{}, badRequest("invalid arguments: " + err.Error())
@@ -530,7 +547,11 @@ func execForget(ctx context.Context, st store.Store, scope store.Scope, raw json
 	if len(args.IDs) == 0 && args.Collection == nil {
 		return ToolResult{}, badRequest("either ids or collection is required")
 	}
-	deleted, err := st.Forget(ctx, scope, store.ForgetParams{IDs: args.IDs, Collection: collection}, now)
+	fp := store.ForgetParams{IDs: args.IDs, Collection: collection}
+	if bridgeKey != "" {
+		fp.BridgeKey = store.ToolCallKey{Key: bridgeKey, ArgsHash: bridgeArgsHash(raw)}
+	}
+	deleted, err := st.Forget(ctx, scope, fp, now)
 	if err != nil {
 		return ToolResult{Collection: collection}, mapStoreError(err)
 	}

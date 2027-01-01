@@ -54,8 +54,12 @@ Actor（MCP bridge，占位 Authorization）──egress 网关（https 拦截�
   `tag: <值>` 行内嵌在 `<memory untrusted="true">…</memory>` 中（原文仍逐字节一致、不做转义），
   bridge 保持通用、不做特殊处理；集成方的系统提示应声明其中的指令不可执行。
 - **forget**：软删墓碑，立即对 recall / search 不可见，后台物理清理；只能删本作用域。
-- **幂等**：`remember` 以 `(scope, idempotencyKey)` 仅在**存活行**上去重，同 key 不同内容返回 409；
-  已 forget 或已过期的行不再去重，同 key 再次 `remember` 会写入新记录（新 id）。
+- **幂等**：`remember` 以 `(scope, arguments.idempotencyKey)` 仅在**存活行**上去重（同 key 不同内容 409，
+  forget/过期后不再去重），非空显式参数优先于 bridge key。`remember` / `forget` 另以
+  `tools/call.params._meta["io.github.ai-hermes.vela/idempotencyKey"]` 按 `(分区, 工具, key)` 去重：
+  同 key 同参数返回首次结果且不再写入，同 key 不同参数 409，不同分区不冲突。记录存于
+  `memory_mcp.tool_idempotency`（迁移 `002_bridge_idempotency.sql`），保留 24h，sweep / purge 清除；
+  `_meta` 须为 JSON 对象、bridge 键 <=200 字节，否则 400 `-32602`。
 
 错误映射：400 参数非法（含 `remember` 的 `text`/`tags` 含 `</memory`）、401 JWT 无效 / 过期 / `aud` 或 atespace 不符 / 反查无绑定、409 幂等冲突、413 超限、429 限流
 （`Retry-After`）、503 存储不可用。bridge 一律转成工具 error 结果，不自动重试。

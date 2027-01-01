@@ -115,6 +115,49 @@ func scanEntry(row scanner) (Entry, error) {
 	return e, nil
 }
 
+// claimBridge deduplicates a tool call by its bridge key in the current scope
+// transaction: a new key is claimed (its effect and result commit atomically),
+// a repeat with the same arguments hash returns the stored payload, and
+// different arguments return ErrConflict.
+func (p *PostgresStore) claimBridge(ctx context.Context, tx pgx.Tx, scope Scope, tool string, key ToolCallKey, now time.Time) ([]byte, bool, error) {
+	if _, err := tx.Exec(ctx, `DELETE FROM memory_mcp.tool_idempotency
+		WHERE tenant=$1 AND agent=$2 AND aggregate=$3 AND tool=$4 AND idempotency_key=$5 AND expires_at <= $6`,
+		scope.Tenant, scope.Agent, scope.Aggregate, tool, key.Key, now); err != nil {
+		return nil, false, fmt.Errorf("clear stale bridge idempotency: %w", err)
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO memory_mcp.tool_idempotency
+		(tenant, agent, aggregate, tool, idempotency_key, args_hash, result, created_at, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
+		ON CONFLICT (tenant, agent, aggregate, tool, idempotency_key) DO NOTHING`,
+		scope.Tenant, scope.Agent, scope.Aggregate, tool, key.Key, key.ArgsHash, now, now.Add(BridgeDedupTTL))
+	if err != nil {
+		return nil, false, fmt.Errorf("claim bridge idempotency: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil, true, nil
+	}
+	// The conflicting insert waited for the claimer to finish; its outcome is final.
+	var argsHash, stored string
+	if err := tx.QueryRow(ctx, `SELECT args_hash, COALESCE(result::text, '') FROM memory_mcp.tool_idempotency
+		WHERE tenant=$1 AND agent=$2 AND aggregate=$3 AND tool=$4 AND idempotency_key=$5`,
+		scope.Tenant, scope.Agent, scope.Aggregate, tool, key.Key).Scan(&argsHash, &stored); err != nil {
+		return nil, false, fmt.Errorf("read bridge idempotency: %w", err)
+	}
+	if argsHash != key.ArgsHash {
+		return nil, false, ErrConflict
+	}
+	return []byte(stored), false, nil
+}
+
+func recordBridge(ctx context.Context, tx pgx.Tx, scope Scope, tool, key string, payload []byte) error {
+	if _, err := tx.Exec(ctx, `UPDATE memory_mcp.tool_idempotency SET result = $1::jsonb
+		WHERE tenant=$2 AND agent=$3 AND aggregate=$4 AND tool=$5 AND idempotency_key=$6`,
+		string(payload), scope.Tenant, scope.Agent, scope.Aggregate, tool, key); err != nil {
+		return fmt.Errorf("record bridge idempotency result: %w", err)
+	}
+	return nil
+}
+
 func (p *PostgresStore) Remember(ctx context.Context, scope Scope, params RememberParams, now time.Time) (RememberResult, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
@@ -130,6 +173,20 @@ func (p *PostgresStore) Remember(ctx context.Context, scope Scope, params Rememb
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
 		hex.EncodeToString(sum[:])); err != nil {
 		return RememberResult{}, fmt.Errorf("lock scope: %w", err)
+	}
+
+	if params.BridgeKey.Key != "" {
+		stored, claimed, err := p.claimBridge(ctx, tx, scope, toolRemember, params.BridgeKey, now)
+		if err != nil {
+			return RememberResult{}, err
+		}
+		if !claimed {
+			var s bridgeRememberResult
+			if err := json.Unmarshal(stored, &s); err != nil {
+				return RememberResult{}, err
+			}
+			return RememberResult{Entry: Entry{ID: s.ID, Scope: scope, Collection: s.Collection, CreatedAt: s.CreatedAt, ExpiresAt: s.ExpiresAt}, Deduped: true}, nil
+		}
 	}
 
 	if params.IdempotencyKey != "" {
@@ -194,6 +251,12 @@ func (p *PostgresStore) Remember(ctx context.Context, scope Scope, params Rememb
 		params.ID, scope.Tenant, scope.Agent, scope.Aggregate, params.Collection, params.Text,
 		string(tagsJSON), now, params.ExpiresAt, idem, params.ContentHash, newBytes); err != nil {
 		return RememberResult{}, fmt.Errorf("insert memory entry: %w", err)
+	}
+	if params.BridgeKey.Key != "" {
+		payload, _ := json.Marshal(bridgeRememberResult{ID: params.ID, Collection: params.Collection, CreatedAt: now, ExpiresAt: params.ExpiresAt})
+		if err := recordBridge(ctx, tx, scope, toolRemember, params.BridgeKey.Key, payload); err != nil {
+			return RememberResult{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return RememberResult{}, fmt.Errorf("commit remember: %w", err)
@@ -320,6 +383,19 @@ func (p *PostgresStore) Forget(ctx context.Context, scope Scope, params ForgetPa
 	if err := setScopeTx(ctx, tx, scope); err != nil {
 		return 0, err
 	}
+	if params.BridgeKey.Key != "" {
+		stored, claimed, err := p.claimBridge(ctx, tx, scope, toolForget, params.BridgeKey, now)
+		if err != nil {
+			return 0, err
+		}
+		if !claimed {
+			var s bridgeForgetResult
+			if err := json.Unmarshal(stored, &s); err != nil {
+				return 0, err
+			}
+			return s.Deleted, nil
+		}
+	}
 	var sb strings.Builder
 	sb.WriteString(`UPDATE memory_mcp.memory_entries SET deleted_at = $1
 		WHERE tenant = $2 AND agent = $3 AND aggregate = $4
@@ -339,10 +415,17 @@ func (p *PostgresStore) Forget(ctx context.Context, scope Scope, params ForgetPa
 	if err != nil {
 		return 0, fmt.Errorf("tombstone entries: %w", err)
 	}
+	deleted := tag.RowsAffected()
+	if params.BridgeKey.Key != "" {
+		payload, _ := json.Marshal(bridgeForgetResult{Deleted: deleted})
+		if err := recordBridge(ctx, tx, scope, toolForget, params.BridgeKey.Key, payload); err != nil {
+			return 0, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit forget: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	return deleted, nil
 }
 
 func (p *PostgresStore) List(ctx context.Context, scope Scope, now time.Time) ([]CollectionStat, error) {
@@ -469,6 +552,20 @@ func (p *PostgresStore) Purge(ctx context.Context, filter PurgeFilter) (int64, e
 	if err != nil {
 		return 0, fmt.Errorf("purge entries: %w", err)
 	}
+	// Bridge idempotency records are partition-scoped (not collection-scoped).
+	idem := `DELETE FROM memory_mcp.tool_idempotency WHERE tenant = $1`
+	idemArgs := []any{filter.Tenant}
+	if filter.Agent != "" {
+		idem += ` AND agent = $` + strconv.Itoa(len(idemArgs)+1)
+		idemArgs = append(idemArgs, filter.Agent)
+	}
+	if filter.Aggregate != "" {
+		idem += ` AND aggregate = $` + strconv.Itoa(len(idemArgs)+1)
+		idemArgs = append(idemArgs, filter.Aggregate)
+	}
+	if _, err := tx.Exec(ctx, idem, idemArgs...); err != nil {
+		return 0, fmt.Errorf("purge bridge idempotency: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit purge: %w", err)
 	}
@@ -491,10 +588,17 @@ func (p *PostgresStore) Sweep(ctx context.Context, now time.Time) (int64, error)
 	if err != nil {
 		return 0, fmt.Errorf("sweep entries: %w", err)
 	}
+	removed := tag.RowsAffected()
+	idemTag, err := tx.Exec(ctx,
+		`DELETE FROM memory_mcp.tool_idempotency WHERE expires_at <= $1`, now)
+	if err != nil {
+		return 0, fmt.Errorf("sweep bridge idempotency: %w", err)
+	}
+	removed += idemTag.RowsAffected()
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit sweep: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	return removed, nil
 }
 
 func (p *PostgresStore) Ping(ctx context.Context) error {
