@@ -17,6 +17,32 @@ var (
 	ErrQuota = errors.New("quota exceeded")
 )
 
+const (
+	// BridgeDedupTTL is how long a bridge tool-call idempotency record is retained.
+	BridgeDedupTTL = 24 * time.Hour
+
+	toolRemember = "remember"
+	toolForget   = "forget"
+)
+
+// ToolCallKey is the bridge idempotency key for one side-effecting tool call,
+// scoped to the (tenant, agent, aggregate) partition and tool name.
+type ToolCallKey struct {
+	Key      string
+	ArgsHash string
+}
+
+type bridgeRememberResult struct {
+	ID         string    `json:"id"`
+	Collection string    `json:"collection"`
+	CreatedAt  time.Time `json:"createdAt"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+}
+
+type bridgeForgetResult struct {
+	Deleted int64 `json:"deleted"`
+}
+
 // Scope is the isolation unit for all memory data.
 type Scope struct {
 	Tenant    string
@@ -53,6 +79,8 @@ type RememberParams struct {
 	ExpiresAt      time.Time
 	IdempotencyKey string
 	ContentHash    string
+	// BridgeKey deduplicates the whole call; mutually exclusive with IdempotencyKey.
+	BridgeKey ToolCallKey
 }
 
 // RememberResult is returned by Remember. Deduped is true when an existing
@@ -85,6 +113,7 @@ type SearchParams struct {
 type ForgetParams struct {
 	IDs        []string
 	Collection string
+	BridgeKey  ToolCallKey
 }
 
 // CollectionStat describes one collection within a scope.

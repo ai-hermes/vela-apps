@@ -897,6 +897,96 @@ func TestAdminUsageAndPurge(t *testing.T) {
 	}
 }
 
+// TestMCPBridgeMetaIdempotency covers dedup by the bridge _meta idempotency
+// key end to end: partition scoping, argument conflict, precedence over
+// arguments.idempotencyKey, retention, and _meta validation.
+func TestMCPBridgeMetaIdempotency(t *testing.T) {
+	e := newTestEnv(t, testEnvOpts{})
+	e.bind("vela-runtime", "actor-a", "uid-a", auth.Binding{TenantID: "tenant-1", AgentID: "agent-a", Isolation: "shared"})
+	e.bind("vela-runtime", "actor-b", "uid-b", auth.Binding{TenantID: "tenant-1", AgentID: "agent-b", Isolation: "shared"})
+	const metaKey = "io.github.ai-hermes.vela/idempotencyKey"
+	meta := func(key string) map[string]any { return map[string]any{metaKey: key} }
+	call := func(token, aggregate, tool string, args map[string]any, extra any) (*httptest.ResponseRecorder, rpcResp, map[string]any) {
+		params := map[string]any{"name": tool, "arguments": args}
+		if extra != nil {
+			params["_meta"] = extra
+		}
+		rec, rpc := e.rpc(token, aggregate, "tools/call", params)
+		var tcr toolCallResult
+		var payload map[string]any
+		if rpc.Error == nil && len(rpc.Result) > 0 {
+			if err := json.Unmarshal(rpc.Result, &tcr); err != nil {
+				t.Fatalf("decode tool result: %v", err)
+			}
+			if len(tcr.Content) > 0 {
+				_ = json.Unmarshal([]byte(tcr.Content[0].Text), &payload)
+			}
+		}
+		return rec, rpc, payload
+	}
+	tokA := e.tokenFor("vela-runtime", "actor-a", "uid-a")
+	tokB := e.tokenFor("vela-runtime", "actor-b", "uid-b")
+
+	// Same key + same arguments replays the first result with a single write.
+	rec, rpc, first := call(tokA, "agg-1", "remember", map[string]any{"text": "bridge dedup"}, meta("bridge-key-1"))
+	if rec.Code != http.StatusOK || rpc.Error != nil {
+		t.Fatalf("first remember: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, rpc, replay := call(tokA, "agg-1", "remember", map[string]any{"text": "bridge dedup"}, meta("bridge-key-1")); rpc.Error != nil || replay["id"] != first["id"] || replay["createdAt"] != first["createdAt"] {
+		t.Fatalf("replay mismatch: %+v vs %+v rpc=%+v", replay, first, rpc)
+	}
+	if _, _, recallPayload, _ := e.callTool(tokA, "agg-1", "recall", map[string]any{}); len(entriesOf(t, recallPayload)) != 1 {
+		t.Fatalf("bridge replay wrote a second entry: %+v", recallPayload)
+	}
+	if rec, rpc, _ := call(tokA, "agg-1", "remember", map[string]any{"text": "changed"}, meta("bridge-key-1")); rec.Code != http.StatusConflict || rpc.Error == nil || rpc.Error.Code != -32009 {
+		t.Fatalf("expected 409 -32009, status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Same key in another partition (aggregate / agent) does not collide.
+	for _, p := range []struct{ tok, agg string }{{tokA, "agg-2"}, {tokB, "agg-1"}} {
+		if _, rpc, got := call(p.tok, p.agg, "remember", map[string]any{"text": "other"}, meta("bridge-key-1")); rpc.Error != nil || got["id"] == first["id"] {
+			t.Fatalf("cross-partition collision %+v: %+v rpc=%+v", p, got, rpc)
+		}
+	}
+	// Precedence: a non-empty arguments.idempotencyKey wins over _meta.
+	_, rpc, argFirst := call(tokA, "agg-3", "remember", map[string]any{"text": "arg wins", "idempotencyKey": "arg-key"}, meta("bridge-arg"))
+	if rpc.Error != nil {
+		t.Fatalf("argument idempotency remember: %+v", rpc.Error)
+	}
+	if _, rpc, got := call(tokA, "agg-3", "remember", map[string]any{"text": "arg wins", "idempotencyKey": "arg-key"}, meta("other-meta")); rpc.Error != nil || got["id"] != argFirst["id"] {
+		t.Fatalf("argument key should dedupe independently of _meta: %+v rpc=%+v", got, rpc)
+	}
+	if _, rpc, got := call(tokA, "agg-3", "remember", map[string]any{"text": "arg wins", "idempotencyKey": "arg-key-2"}, meta("bridge-arg")); rpc.Error != nil || got["id"] == argFirst["id"] {
+		t.Fatalf("meta key must not dedupe when argument key is present: %+v rpc=%+v", got, rpc)
+	}
+	// forget dedupes by _meta too: replay returns the first count, no second effect.
+	if _, rpc, got := call(tokA, "agg-2", "forget", map[string]any{"collection": "default"}, meta("forget-1")); rpc.Error != nil || got["deleted"].(float64) != 1 {
+		t.Fatalf("bridge forget: %+v rpc=%+v", got, rpc)
+	}
+	_, _, _, _ = e.callTool(tokA, "agg-2", "remember", map[string]any{"text": "added later"})
+	if _, rpc, got := call(tokA, "agg-2", "forget", map[string]any{"collection": "default"}, meta("forget-1")); rpc.Error != nil || got["deleted"].(float64) != 1 {
+		t.Fatalf("bridge forget replay: %+v rpc=%+v", got, rpc)
+	}
+	if _, _, after, _ := e.callTool(tokA, "agg-2", "recall", map[string]any{}); len(entriesOf(t, after)) != 1 {
+		t.Fatalf("forget replay applied a second effect: %+v", after)
+	}
+	// After the 24h retention TTL the bridge key is fresh again.
+	e.now = e.now.Add(24*time.Hour + time.Second)
+	freshTok := e.tokenFor("vela-runtime", "actor-a", "uid-a")
+	if _, rpc, got := call(freshTok, "agg-1", "remember", map[string]any{"text": "bridge dedup"}, meta("bridge-key-1")); rpc.Error != nil || got["id"] == first["id"] {
+		t.Fatalf("expected fresh write after retention: %+v rpc=%+v", got, rpc)
+	}
+	// _meta validation: non-object, non-string key, oversized key -> 400 -32602;
+	// unknown fields inside _meta are still ignored.
+	for _, bad := range []any{map[string]any{metaKey: 123}, map[string]any{metaKey: strings.Repeat("k", 201)}, "not-an-object"} {
+		if rec, rpc, _ := call(freshTok, "agg-1", "recall", map[string]any{}, bad); rec.Code != http.StatusBadRequest || rpc.Error == nil || rpc.Error.Code != -32602 {
+			t.Fatalf("bad _meta %v: status=%d body=%s", bad, rec.Code, rec.Body.String())
+		}
+	}
+	if rec, rpc, _ := call(freshTok, "agg-1", "recall", map[string]any{}, map[string]any{"other": "value"}); rec.Code != http.StatusOK || rpc.Error != nil {
+		t.Fatalf("unknown _meta field must be ignored: %s", rec.Body.String())
+	}
+}
+
 func TestHealthReadyAndMetricsEndpoints(t *testing.T) {
 	e := newTestEnv(t, testEnvOpts{})
 	if rec := e.do(httptest.NewRequest(http.MethodGet, "/healthz", nil)); rec.Code != http.StatusOK {

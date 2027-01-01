@@ -18,7 +18,7 @@ func testScope() store.Scope {
 
 func execTool(t *testing.T, st store.Store, scope store.Scope, name, args string, now time.Time) (ToolResult, *CallError) {
 	t.Helper()
-	return ExecuteTool(context.Background(), st, scope, name, json.RawMessage(args), now)
+	return ExecuteTool(context.Background(), st, scope, name, json.RawMessage(args), "", now)
 }
 
 func TestToolValidationAndLimits(t *testing.T) {
