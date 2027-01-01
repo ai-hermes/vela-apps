@@ -27,6 +27,8 @@ export type Notification = {
   schedulePrompt: string | null;
 };
 export type NotificationPage = { notifications: Notification[]; nextCursor: string | null };
+export type Memory = { id: string; collection: string; text: string; createdAt: string; expiresAt: string };
+export type MemoryPage = { memories: Memory[]; nextCursor: string | null };
 
 export class ApiError extends Error {
   readonly status: number;
@@ -107,3 +109,9 @@ export const listNotifications = (cursor?: string | null) =>
   api<NotificationPage>(cursor ? `/api/notifications?${new URLSearchParams({ cursor })}` : '/api/notifications');
 export const markNotification = (write: Writer, id: string, read: boolean) =>
   write<{ notification: Notification }>(`/api/notifications/${id}/read`, { body: { read } });
+export const listMemories = (cursor?: string | null) =>
+  api<MemoryPage>(cursor ? `/api/memories?${new URLSearchParams({ cursor })}` : '/api/memories');
+export const searchMemories = (query: string, cursor?: string | null) =>
+  api<MemoryPage>(`/api/memories/search?${new URLSearchParams({ q: query, ...(cursor ? { cursor } : {}) })}`);
+export const deleteMemories = (write: Writer, ids: string[]) =>
+  write<{ deleted: number }>('/api/memories/delete', { body: { ids } });
