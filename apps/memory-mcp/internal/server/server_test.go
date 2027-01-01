@@ -939,3 +939,59 @@ func (f failingStore) Purge(context.Context, store.PurgeFilter) (int64, error) {
 func (f failingStore) Sweep(context.Context, time.Time) (int64, error)         { return 0, f.err }
 func (f failingStore) Ping(context.Context) error                              { return f.err }
 func (f failingStore) Close() error                                            { return nil }
+
+// TestMCPToolCallAcceptsBridgeMeta verifies that the Vela bridge's injected
+// params._meta (idempotency metadata, vela docs/mcp-service-contract.md §3.3)
+// is accepted and ignored on tools/call, while a non-object _meta or any other
+// unknown params field still fails with -32602.
+func TestMCPToolCallAcceptsBridgeMeta(t *testing.T) {
+	e := newTestEnv(t, testEnvOpts{})
+	e.bind("vela-runtime", "actor-a", "uid-a", auth.Binding{TenantID: "tenant-1", AgentID: "agent-a", Isolation: "shared"})
+	tokA := e.tokenFor("vela-runtime", "actor-a", "uid-a")
+	const metaKey = "io.github.ai-hermes.vela/idempotencyKey"
+
+	t.Run("remember with _meta object and Idempotency-Key header", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remember","arguments":{"text":"meta-accepted-1"},"_meta":{"` + metaKey + `":"k1"}}}`
+		rec := e.mcpRaw(tokA, "agg-meta", map[string]string{"Idempotency-Key": "k1"}, body)
+		rpc := parseRPC(t, rec)
+		if rec.Code != http.StatusOK || rpc.Error != nil {
+			t.Fatalf("remember with _meta: status=%d rpc=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("recall with _meta object returns 200", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{},"_meta":{"` + metaKey + `":"k2"}}}`
+		rec := e.mcpRaw(tokA, "agg-meta", map[string]string{"Idempotency-Key": "k2"}, body)
+		rpc := parseRPC(t, rec)
+		if rec.Code != http.StatusOK || rpc.Error != nil {
+			t.Fatalf("recall with _meta: status=%d rpc=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("non-object _meta rejected", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{},"_meta":"x"}}`
+		rec := e.mcpRaw(tokA, "agg-meta", nil, body)
+		rpc := parseRPC(t, rec)
+		if rec.Code != http.StatusBadRequest || rpc.Error == nil || rpc.Error.Code != -32602 {
+			t.Fatalf("non-object _meta: status=%d rpc=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("other unknown params field still rejected", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{},"foo":1}}`
+		rec := e.mcpRaw(tokA, "agg-meta", nil, body)
+		rpc := parseRPC(t, rec)
+		if rec.Code != http.StatusBadRequest || rpc.Error == nil || rpc.Error.Code != -32602 {
+			t.Fatalf("unknown params field: status=%d rpc=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("null _meta treated as absent", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{},"_meta":null}}`
+		rec := e.mcpRaw(tokA, "agg-meta", nil, body)
+		rpc := parseRPC(t, rec)
+		if rec.Code != http.StatusOK || rpc.Error != nil {
+			t.Fatalf("null _meta: status=%d rpc=%s", rec.Code, rec.Body.String())
+		}
+	})
+}
