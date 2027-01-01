@@ -110,6 +110,17 @@ CREATE TABLE IF NOT EXISTS worker_progress (
     stage TEXT NOT NULL, failures INTEGER NOT NULL, next_run REAL,
     error TEXT
 );
+CREATE TABLE IF NOT EXISTS subscription (
+    repo_id INTEGER NOT NULL, number INTEGER NOT NULL, ticket_id TEXT NOT NULL REFERENCES ticket(id),
+    PRIMARY KEY (repo_id, number)
+);
+CREATE TABLE IF NOT EXISTS followup (
+    id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES ticket(id),
+    repo_id INTEGER NOT NULL, comment_id INTEGER NOT NULL, repair TEXT NOT NULL, prompt TEXT NOT NULL,
+    input_key TEXT UNIQUE, vela_request_id TEXT, plan TEXT, commit_sha TEXT,
+    status TEXT NOT NULL DEFAULT 'accepted', failures INTEGER NOT NULL DEFAULT 0, next_run REAL, error TEXT,
+    UNIQUE (repo_id, comment_id)
+);
 """
 
 
@@ -174,6 +185,16 @@ def ingest(db, policy, secret, event, guid, signature, raw):
         return receipt
 
 
+def policy_check(policy, mandate, ticket_id):
+    expected = {
+        "version": 1, "operation": "open_or_update_pr", "repository": policy.repository,
+        "repository_id": policy.repository_id, "installation_id": policy.installation_id,
+        "base": policy.base, "publisher_id": policy.publisher_id, "branch": "vela/" + ticket_id,
+    }
+    if any(mandate.get(key) != value for key, value in expected.items()) or mandate["sender_id"] not in policy.requester_ids:
+        raise Rejected("ticket Mandate differs from current publisher policy")
+
+
 def accept_comment(db, policy, body, digest):
     repo = object_at(body, "repository")
     install = object_at(body, "installation")
@@ -190,18 +211,43 @@ def accept_comment(db, policy, body, digest):
 
     keys = (repo["id"], comment["id"])
     previous = db.execute("""
-        SELECT trigger_event.decision, ticket.id FROM trigger_event
-        LEFT JOIN ticket USING (repo_id, comment_id) WHERE repo_id=? AND comment_id=?
+        SELECT trigger_event.decision, COALESCE(ticket.id, followup.ticket_id) AS ticket, followup.id AS followup
+        FROM trigger_event LEFT JOIN ticket USING (repo_id, comment_id)
+        LEFT JOIN followup ON followup.repo_id = trigger_event.repo_id AND followup.comment_id = trigger_event.comment_id
+        WHERE trigger_event.repo_id=? AND trigger_event.comment_id=?
     """, keys).fetchone()
     if previous:
-        return receipt_for(previous["decision"], previous["id"])
+        receipt = receipt_for(previous["decision"], previous["ticket"])
+        if previous["followup"]:
+            receipt["followup"] = previous["followup"]
+        return receipt
 
     repair = candidate_from_command(comment.get("body"))
-    if issue.get("state") != "open" or "pull_request" in issue:
-        decision = "denied_thread"
-    elif not (sender.get("type") == author.get("type") == "User" and positive(author.get("id"))
-              and sender["id"] == author["id"] and sender["id"] in policy.requester_ids):
+    subscription = db.execute("SELECT ticket_id FROM subscription WHERE repo_id=? AND number=?",
+                              (repo["id"], issue["number"])).fetchone()
+    sender_ok = (sender.get("type") == author.get("type") == "User" and positive(author.get("id"))
+                 and sender["id"] == author["id"] and sender["id"] in policy.requester_ids)
+    ticket_id = followup_id = None
+    if not sender_ok:
         decision = "denied_sender"
+    elif issue.get("state") != "open":
+        decision = "denied_thread"
+    elif subscription is not None:
+        ticket_id = subscription["ticket_id"]
+        ticket, mandate = load_ticket(db, ticket_id)
+        if ticket["pr_state"] in ("closed", "merged"):
+            decision = "denied_thread"
+        elif repair is None:
+            decision = "needs_triage"
+        else:
+            try:
+                policy_check(policy, mandate, ticket_id)
+            except Rejected:
+                decision = "denied_mandate"
+            else:
+                decision = "followup"
+    elif "pull_request" in issue:
+        decision = "denied_thread"
     elif repair is None:
         decision = "denied_command"
     else:
@@ -209,6 +255,13 @@ def accept_comment(db, policy, body, digest):
 
     db.execute("INSERT OR IGNORE INTO thread VALUES (?, ?, ?)", (repo["id"], issue["id"], issue["number"]))
     db.execute("INSERT INTO trigger_event VALUES (?, ?, ?, ?, ?, ?)", (*keys, issue["id"], sender["id"], digest, decision))
+    if decision in ("needs_triage", "denied_mandate"):
+        return {"decision": decision}
+    if decision == "followup":
+        followup_id = "f-" + uuid4().hex
+        db.execute("INSERT INTO followup(id, ticket_id, repo_id, comment_id, repair, prompt) VALUES (?, ?, ?, ?, ?, ?)",
+                   (followup_id, ticket_id, *keys, json.dumps(repair), prompt_for(repair)))
+        return {"decision": decision, "ticket": ticket_id, "followup": followup_id}
     if decision != "accepted":
         return receipt_for(decision)
 
@@ -223,6 +276,7 @@ def accept_comment(db, policy, body, digest):
     }
     db.execute("INSERT INTO ticket(id, repo_id, comment_id, mandate, prompt) VALUES (?, ?, ?, ?, ?)",
                (ticket_id, *keys, json.dumps(mandate), prompt_for(repair)))
+    db.execute("INSERT INTO subscription VALUES (?, ?, ?)", (repo["id"], issue["number"], ticket_id))
     return receipt_for(decision, ticket_id)
 
 
@@ -259,6 +313,21 @@ def dispatch(db, vela, ticket_id):
     return assignment_id
 
 
+def candidate_from_answer(request, expected):
+    text = object_at(request, "answer").get("text")
+    candidate = None
+    try:
+        if isinstance(text, str) and len(text) <= 1024:
+            text = text.strip()
+            fence = JSON_FENCE.fullmatch(text)
+            candidate = json_load(fence[1] if fence else text)
+    except (ValueError, RecursionError):
+        pass
+    if candidate != expected:
+        raise Rejected("candidate diff exceeds the authorized repair")
+    return candidate
+
+
 def read_candidate(vela, ticket, mandate):
     vela.check_binding(mandate)
     if not ticket["assignment_id"]:
@@ -271,15 +340,71 @@ def read_candidate(vela, ticket, mandate):
         raise AssignmentPending("Vela assignment has no completed answer")
     if request.get("status") != "completed":
         raise Rejected("Vela assignment has no completed answer")
-    text = object_at(request, "answer").get("text")
-    candidate = None
-    try:
-        if isinstance(text, str) and len(text) <= 1024:
-            text = text.strip()
-            fence = JSON_FENCE.fullmatch(text)
-            candidate = json_load(fence[1] if fence else text)
-    except (ValueError, RecursionError):
-        pass
-    if candidate != mandate["repair"]:
-        raise Rejected("candidate diff exceeds the authorized repair")
-    return candidate
+    return candidate_from_answer(request, mandate["repair"])
+
+
+def load_followup(db, followup_id):
+    followup = db.execute("SELECT * FROM followup WHERE id=?", (followup_id,)).fetchone()
+    if followup is None:
+        raise Rejected("unknown follow-up", 404)
+    ticket, mandate = load_ticket(db, followup["ticket_id"])
+    repair = json_load(followup["repair"])
+    if (not isinstance(repair, dict) or set(repair) != {"path", "old", "new"}
+            or not all(isinstance(repair[k], str) for k in repair)
+            or not re.fullmatch(DOCUMENT, repair["path"]) or not re.fullmatch(RELATIVE, repair["old"])
+            or not re.fullmatch(RELATIVE, repair["new"]) or repair["old"] == repair["new"]):
+        raise Rejected("follow-up repair exceeds the Mandate")
+    return followup, ticket, mandate, repair
+
+
+def verify_followup_request(request, ticket_id, followup_id, mandate):
+    if (not isinstance(request, dict)
+            or [request.get(k) for k in ("tenantId", "agentId", "aggregateId", "requestId")]
+            != [*mandate["vela"][1:], ticket_id, followup_id]
+            or not UUID.fullmatch(str(request.get("id")))):
+        raise Rejected("Vela follow-up identity mismatch")
+    return request["id"]
+
+
+def read_followup_candidate(vela, ticket, followup, mandate, repair):
+    vela.check_binding(mandate)
+    if not followup["vela_request_id"]:
+        raise Rejected("follow-up has no Vela assignment")
+    vela.check_dedicated()
+    request = vela.request(followup["vela_request_id"])
+    if followup["vela_request_id"] == ticket["assignment_id"]:
+        assignment_id = verify_assignment(request, ticket["id"], mandate)
+    else:
+        assignment_id = verify_followup_request(request, ticket["id"], followup["id"], mandate)
+    if assignment_id != followup["vela_request_id"]:
+        raise Rejected("Vela assignment ID mismatch")
+    if request.get("status") in ("queued", "admitted"):
+        raise AssignmentPending("Vela assignment has no completed answer")
+    if request.get("status") != "completed":
+        raise Rejected("Vela assignment has no completed answer")
+    return candidate_from_answer(request, repair)
+
+
+def route_followup(db, policy, vela, followup_id):
+    followup, ticket, mandate, repair = load_followup(db, followup_id)
+    policy_check(policy, mandate, ticket["id"])
+    vela.check_binding(mandate)
+    vela.check_dedicated()
+    if not ticket["assignment_id"] or not ticket["pr_number"]:
+        raise Rejected("ticket has no published Vela assignment and pull request")
+    request = vela.request(ticket["assignment_id"])
+    assignment_id = verify_assignment(request, ticket["id"], mandate)
+    if request.get("status") in ("queued", "admitted"):
+        key = "vela-followup:" + followup_id
+        receipt = vela.input(assignment_id, key, followup["prompt"])
+        if not isinstance(receipt, dict) or receipt.get("requestId") != assignment_id:
+            raise Rejected("Vela input receipt identity mismatch")
+        updates = (assignment_id, key)
+    else:
+        new_request = vela.submit(followup["id"], followup["prompt"],
+                                  request_id=followup["id"], aggregate_id=ticket["id"])
+        assignment_id = verify_followup_request(new_request, ticket["id"], followup["id"], mandate)
+        updates = (assignment_id, None)
+    with db:
+        db.execute("UPDATE followup SET status='dispatched', vela_request_id=?, input_key=? WHERE id=?",
+                   (*updates, followup_id))

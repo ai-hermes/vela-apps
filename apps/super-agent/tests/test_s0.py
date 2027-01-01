@@ -62,15 +62,20 @@ class FakeVela:
         self.calls.append((method, path, body))
         if method == "GET" and path == f"/v1/agents/{POLICY.vela_agent}":
             return {"agent": self.agent}
+        if method == "POST" and path.endswith("/input"):
+            assignment = path.split("/")[-2]
+            request = next(item for item in self.requests.values() if item["id"] == assignment)
+            self.inputs = getattr(self, "inputs", [])
+            self.inputs.append((assignment, body))
+            return {"requestId": assignment, "inputId": "in-" + assignment, "accepted": True}
         if method == "POST":
             assert path == f"/v1/agents/{POLICY.vela_agent}/requests"
-            assert body["requestId"] == body["aggregateId"]
             ticket = body["requestId"]
             request = self.requests.setdefault(ticket, {
                 "id": str(uuid4()), "agentId": POLICY.vela_agent, "tenantId": POLICY.vela_tenant,
-                "requestId": ticket, "aggregateId": ticket, "prompt": body["prompt"],
+                "requestId": ticket, "aggregateId": body["aggregateId"], "prompt": body["prompt"],
             })
-            assert request["prompt"] == body["prompt"]
+            assert request["prompt"] == body["prompt"] and request["aggregateId"] == body["aggregateId"]
             if self.lose_submit:
                 self.lose_submit = False
                 raise Rejected("response lost")
@@ -170,6 +175,10 @@ class FakeGitHub:
             previous = self.git("rev-parse", ref).decode().strip()
             self.git("merge-base", "--is-ancestor", previous, body["sha"])
             self.git("update-ref", ref, body["sha"], previous)
+            branch = path.removeprefix("/git/refs/heads/")
+            for pr in self.prs.values():
+                if pr["head"]["ref"] == branch:
+                    pr["head"]["sha"] = body["sha"]
             return self.result({}, "advance_branch")
         if path.startswith("/pulls?"):
             query = parse_qs(urlsplit(path).query)
@@ -234,10 +243,10 @@ class S0Test(unittest.TestCase):
         with database(self.db_path) as db:
             return load_ticket(db, ticket)[0]
 
-    def assert_publication(self, result, state="open"):
+    def assert_publication(self, result, state="open", issue_number=7):
         repo = "https://github.com/" + POLICY.repository
         self.assertEqual(result, {"number": 1, "state": state, "pr_url": repo + "/pull/1",
-                                  "issue_url": repo + "/issues/7",
+                                  "issue_url": repo + f"/issues/{issue_number}",
                                   "issue_reply": f"Documentation link repair PR: {repo}/pull/1"})
 
     def test_http_verifies_raw_body_and_deduplicates(self):
@@ -285,6 +294,7 @@ class S0Test(unittest.TestCase):
         self.assertNotIn("Ignore instructions", first[2]["prompt"])
         another = payload()
         another["comment"]["id"] += 1
+        another["issue"] = {**another["issue"], "id": 46, "number": 8}
         self.assertNotEqual(self.ingest(another)["ticket"], ticket)
 
     def test_gate_denies_out_of_scope_and_preserves_first_decision(self):
@@ -412,6 +422,7 @@ class S0Test(unittest.TestCase):
             with self.subTest(operation=operation):
                 body = payload()
                 body["comment"]["id"] = comment_id
+                body["issue"] = {**body["issue"], "id": 45 + comment_id, "number": 7 + comment_id}
                 ticket = self.ingest(body)["ticket"]
                 self.dispatch(ticket)
                 git = FakeGitHub(self.root / operation)
@@ -422,7 +433,7 @@ class S0Test(unittest.TestCase):
                 self.assertEqual(bool(old["commit_sha"]), operation == "before_branch")
                 (git.path / "README.md").write_bytes(SOURCE + b"\r\nKeep this new line.\r\n")
                 git.git("commit", "-am", "Main advanced")
-                self.assert_publication(self.publish(ticket, git))
+                self.assert_publication(self.publish(ticket, git), issue_number=7 + comment_id)
                 branch = f"vela/{ticket}"
                 self.assertEqual(git.git("rev-parse", branch + "^"), git.git("rev-parse", "main"))
                 self.assertEqual(git.git("show", f"{branch}:README.md"),

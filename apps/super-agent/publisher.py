@@ -5,7 +5,8 @@ import json
 import re
 from pathlib import PurePosixPath
 
-from s0 import Rejected, json_load, load_ticket, read_candidate
+from s0 import (Rejected, json_load, load_followup, load_ticket, policy_check, read_candidate,
+                read_followup_candidate)
 from services import UpstreamError
 
 
@@ -36,25 +37,20 @@ def inspect_diff(raw, repair):
     return "\n".join(lines)
 
 
-def policy_check(policy, mandate, ticket_id):
-    expected = {
-        "version": 1, "operation": "open_or_update_pr", "repository": policy.repository,
-        "repository_id": policy.repository_id, "installation_id": policy.installation_id,
-        "base": policy.base, "publisher_id": policy.publisher_id, "branch": "vela/" + ticket_id,
-    }
-    if any(mandate.get(key) != value for key, value in expected.items()) or mandate["sender_id"] not in policy.requester_ids:
-        raise Rejected("ticket Mandate differs from current publisher policy")
+def inspect_plan(github, tree, repair):
+    source = github.document(tree, repair["path"])
+    target = str(PurePosixPath(repair["path"]).parent / repair["new"])
+    github.document(tree, target)
+    text = inspect_diff(github.blob(source), repair)
+    return {"source": source, "path": repair["path"],
+            "content_digest": hashlib.sha256(text.encode()).hexdigest()}, text
 
 
 def prepare_plan(github, repair):
     base = github.ref(github.mandate["base"])
     tree = github.tree_for(base)
-    source = github.document(tree, repair["path"])
-    target = str(PurePosixPath(repair["path"]).parent / repair["new"])
-    github.document(tree, target)
-    text = inspect_diff(github.blob(source), repair)
-    return {"base": base, "tree": tree, "source": source, "path": repair["path"],
-            "content_digest": hashlib.sha256(text.encode()).hexdigest()}, text
+    plan, text = inspect_plan(github, tree, repair)
+    return {"base": base, "tree": tree, **plan}, text
 
 
 def verify_ticket_pr(github, ticket, pr, marker):
@@ -81,6 +77,8 @@ def publication_result(db, ticket_id, mandate, pr, enqueue_reply):
     reply = f"Documentation link repair PR: {pr_url}"
     with db:
         db.execute("UPDATE ticket SET pr_number=?, pr_state=? WHERE id=?", (pr["number"], state, ticket_id))
+        db.execute("INSERT OR IGNORE INTO subscription VALUES (?, ?, ?)",
+                   (mandate["repository_id"], pr["number"], ticket_id))
         if enqueue_reply:
             db.execute("INSERT OR IGNORE INTO outbox(ticket_id, body) VALUES (?, ?)",
                        (ticket_id, f"{reply}\n\n{reply_marker(ticket_id)}"))
@@ -170,6 +168,54 @@ def publish(db, policy, vela, github_factory, ticket_id, *, reconcile_only=False
     github.verify_pr(pr, commit, marker)
     github.verify_base_history(plan["base"], github.ref(mandate["base"]))
     return publication_result(db, ticket_id, mandate, pr, enqueue_reply)
+
+
+def publish_followup(db, policy, vela, github_factory, followup_id):
+    """Apply an authorized follow-up repair to the existing Ticket branch and PR."""
+    followup, ticket, mandate, repair = load_followup(db, followup_id)
+    policy_check(policy, mandate, ticket["id"])
+    if not ticket["pr_number"] or ticket["pr_state"] != "open":
+        raise Rejected("ticket has no open pull request for the follow-up")
+    github = github_factory(mandate)
+    github.check_repository()
+    marker = f"<!-- vela-ticket:{ticket['id']} -->"
+    number = ticket["pr_number"]
+    if followup["commit_sha"] is None:
+        candidate = read_followup_candidate(vela, ticket, followup, mandate, repair)
+        pr = github.pr(number)
+        verify_ticket_pr(github, ticket, pr, marker)
+        if pr.get("state") != "open":
+            raise Rejected("ticket pull request is not open")
+        tree = github.tree_for(ticket["commit_sha"])
+        plan, text = inspect_plan(github, tree, candidate)
+        plan = {"base": json_load(ticket["plan"])["base"], "tree": tree, **plan}
+        commit = github.commit_on_head(plan, text, ticket["id"], ticket["commit_sha"])
+        with db:
+            db.execute("UPDATE followup SET plan=?, commit_sha=? WHERE id=?",
+                       (json.dumps(plan), commit, followup_id))
+        followup = db.execute("SELECT * FROM followup WHERE id=?", (followup_id,)).fetchone()
+    plan, commit, previous = json_load(followup["plan"]), followup["commit_sha"], ticket["commit_sha"]
+    branch = github.ref(mandate["branch"], missing=True)
+    if branch == previous:
+        pr = github.pr(number)
+        verify_ticket_pr(github, ticket, pr, marker)
+        if pr.get("state") != "open":
+            raise Rejected("ticket pull request is not open")
+        github.advance_pr_branch(previous, commit, number)
+    elif branch != commit:
+        raise Rejected("ticket branch has an unexpected commit")
+    pr = github.pr(number)
+    github.verify_pr(pr, commit, marker)
+    if pr.get("state") != "open" or pr["number"] != number:
+        raise Rejected("pull request identity differs from the ticket")
+    github.verify_base_history(plan["base"], github.ref(mandate["base"]))
+    with db:
+        db.execute("UPDATE ticket SET plan=?, commit_sha=?, previous_branch_sha=NULL WHERE id=?",
+                   (json.dumps(plan), commit, ticket["id"]))
+        db.execute("UPDATE followup SET status='published', failures=0, next_run=NULL, error=NULL WHERE id=?",
+                   (followup_id,))
+    return {"followup": followup_id, "ticket": ticket["id"], "pr_number": number, "commit": commit,
+            "state": "merged" if pr.get("merged") is True else pr["state"]}
 
 
 def send_reply(db, policy, github_factory, ticket_id):

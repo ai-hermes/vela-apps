@@ -136,10 +136,14 @@ class Vela:
         ) or agent.get("enabled") is not True:
             raise Rejected("Vela Agent must be enabled and explicitly dedicated to each aggregate")
 
-    def submit(self, ticket, prompt):
+    def submit(self, ticket, prompt, *, request_id=None, aggregate_id=None):
         response = self.api("POST", f"/v1/agents/{self.agent}/requests",
-                            {"requestId": ticket, "aggregateId": ticket, "prompt": prompt})
+                            {"requestId": request_id or ticket, "aggregateId": aggregate_id or ticket, "prompt": prompt})
         return response["request"]
+
+    def input(self, assignment, key, text):
+        return self.api("POST", f"/v1/requests/{assignment}/input",
+                        {"idempotencyKey": key, "kind": "message", "payload": {"text": text, "mode": "followUp"}})
 
     def request(self, assignment):
         return self.api("GET", f"/v1/requests/{assignment}")["request"]
@@ -213,15 +217,22 @@ class GitHub:
             raise Rejected("GitHub blob size mismatch", 502)
         return raw
 
-    def prepare_commit(self, plan, text, ticket, previous_branch):
-        tree = sha(self.api("POST", self.path + "/git/trees", {
+    def write_tree(self, plan, text):
+        return sha(self.api("POST", self.path + "/git/trees", {
             "base_tree": plan["tree"],
             "tree": [{"path": plan["path"], "mode": "100644", "type": "blob", "content": text}],
         })["sha"])
+
+    def prepare_commit(self, plan, text, ticket, previous_branch):
+        tree = self.write_tree(plan, text)
         parents = [plan["base"]]
         if previous_branch is not None:
             parents.append(previous_branch)
         return self.checked_commit(tree, parents, f"Repair documentation link ({ticket})")
+
+    def commit_on_head(self, plan, text, ticket, parent):
+        return self.checked_commit(self.write_tree(plan, text), [parent],
+                                   f"Apply follow-up documentation link repair ({ticket})")
 
     def checked_commit(self, tree, parents, message):
         # Omit author and committer so GitHub attributes the object to the current token.
@@ -246,6 +257,16 @@ class GitHub:
         branch = self.mandate["branch"]
         if self.ref(branch, missing=True) != previous or self.find_pr() is not None:
             raise Rejected("ticket branch or pull request changed before the ref update")
+        self.api("PATCH", self.path + "/git/refs/heads/" + quote(branch), {"sha": commit, "force": False})
+
+    def advance_pr_branch(self, previous, commit, number):
+        branch = self.mandate["branch"]
+        if self.ref(branch, missing=True) != previous:
+            raise Rejected("ticket branch changed before the follow-up update")
+        pr = self.pr(number)
+        if (object_at(pr, "head").get("ref") != branch
+                or object_at(pr, "base").get("ref") != self.mandate["base"]):
+            raise Rejected("pull request identity differs from the ticket")
         self.api("PATCH", self.path + "/git/refs/heads/" + quote(branch), {"sha": commit, "force": False})
 
     def find_pr(self):
