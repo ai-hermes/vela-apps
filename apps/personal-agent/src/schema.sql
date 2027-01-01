@@ -211,3 +211,4 @@ CREATE TABLE IF NOT EXISTS personal_agent.feishu_jobs (
 );
 CREATE INDEX IF NOT EXISTS feishu_pending ON personal_agent.feishu_jobs(app_id, available_at)
   WHERE available_at IS NOT NULL;
+ALTER TABLE personal_agent.feishu_jobs ADD COLUMN IF NOT EXISTS notice text;

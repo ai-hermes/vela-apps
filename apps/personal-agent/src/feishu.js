@@ -2,6 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { createFeishuClient, createFeishuWebhook, FeishuWebhookError, parseTextMessage } from '../../../packages/feishu/index.js';
 import { HttpError, json } from './http.js';
 import { findAccepted, scheduleTransaction, withOwner } from './scheduler.js';
+import { VelaError } from './vela.js';
+
+function permanentFailure(error) {
+  if (error instanceof VelaError) return !error.retryable;
+  if (!(error instanceof HttpError)) return false;
+  if (error.status === 409 && error.message.startsWith('request submission already in flight')) return false;
+  return error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status);
+}
 
 export function configureFeishu(env, request = fetch) {
   if (!Object.keys(env).some(key => key.startsWith('PERSONAL_FEISHU_'))) return;
@@ -108,6 +116,24 @@ export function deliveryWorker(pool, options, sessions, vela) {
   }
 
   async function reply(job) {
+    if (job.notice) return job.notice;
+    let notice;
+    try {
+      const request = await resolveRequest(job);
+      if (!request) notice = 'Session rotated before submission. Please resend your message.';
+      else if (request.status === 'waiting' || (request.waiting && ['queued', 'admitted'].includes(request.status))) {
+        notice = 'This request needs your input in Personal Agent.';
+      } else return render(request.status, request.answer);
+    } catch (error) {
+      if (!permanentFailure(error)) throw error;
+      notice = 'Request failed. See Personal Agent for details.';
+    }
+    // Retry only the Feishu send if delivery of the notice fails.
+    await pool.query('UPDATE personal_agent.feishu_jobs SET notice = $2, prompt = NULL WHERE id = $1', [job.id, notice]);
+    return notice;
+  }
+
+  async function resolveRequest(job) {
     const { aggregate_id: aggregateId, id, prompt } = job;
     const requestId = `${aggregateId}:${id}`;
     let velaId = job.vela_id;
@@ -119,15 +145,15 @@ export function deliveryWorker(pool, options, sessions, vela) {
         });
         velaId = result.request.id;
       } catch (error) {
-        if (error.status !== 409 || (await sessions.current(job)).aggregateId === aggregateId) throw error;
+        if (!(error instanceof HttpError) || error.status !== 409 || error.message !== 'session has been rotated') throw error;
         velaId = await findAccepted(vela, aggregateId, requestId);
-        if (!velaId) return 'Session rotated before submission. Please resend your message.';
+        if (!velaId) return;
       }
       await pool.query('UPDATE personal_agent.feishu_jobs SET vela_id = $2, prompt = NULL WHERE id = $1', [id, velaId]);
     }
     const { request } = await vela.request(velaId);
-    if (request.aggregateId !== aggregateId || request.requestId !== requestId) throw new Error('Unexpected Vela request');
-    return render(request.status, request.answer);
+    if (request.aggregateId !== aggregateId || request.requestId !== requestId) throw new HttpError(404, 'Unexpected Vela request');
+    return request;
   }
 }
 

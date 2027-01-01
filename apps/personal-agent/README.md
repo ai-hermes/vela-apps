@@ -118,6 +118,6 @@ This optional integration handles private text messages only. Group mentions and
 | `PERSONAL_FEISHU_VERIFICATION_TOKEN` | Verification Token |
 | `PERSONAL_FEISHU_BINDINGS` | JSON array of pairs, e.g. `[{"openId":"<app-scoped open_id>","subject":"<OIDC sub>"}]` |
 
-The server checks the signature, timestamp and app ID, then commits event deduplication and message enqueue together. The worker uses the web submission path with the session pinned at intake. If rotation wins before submission, the bot asks the user to resend. Long replies show a preview. The complete answer stays in web history.
+The server checks the signature, timestamp and app ID, then commits event deduplication and message enqueue together. The worker uses the web submission path with the session pinned at intake. If rotation wins before submission, the bot asks the user to resend. Permanent request errors produce a failure notice. If the request needs input, the bot directs the user to Personal Agent and stops polling. The eventual result remains available on the web. Long replies show a preview. The complete answer stays in web history.
 
 PostgreSQL retains event and message IDs for seven days. The worker clears queued prompts after acceptance, checks the binding again at dispatch and retries failed sends after a two-minute lease. A stable send UUID protects retries within Feishu's one-hour deduplication window. A lost acknowledgement followed by a longer outage can cause a duplicate. Pending jobs expire during the same seven-day cleanup.

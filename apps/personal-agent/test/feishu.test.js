@@ -3,6 +3,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
+import { VelaError } from '../src/vela.js';
 import { Pool } from 'pg';
 import { configureFeishu, deliveryWorker, feishuRoute } from '../src/feishu.js';
 import { callbackPath, callbackRoute } from '../src/notifications.js';
@@ -122,4 +123,60 @@ test('signed Feishu DMs share web sessions and scheduled results', async t => {
   assert.deepEqual(sends[2], sends[3]);
   assert.equal(sends[3].receive_id, 'ou_a');
   assert.equal(JSON.parse(sends[3].content).text, 'briefing');
+
+  async function pendingJobs() {
+    const { rows } = await pool.query(`SELECT id FROM personal_agent.feishu_jobs
+      WHERE app_id = $1 AND available_at IS NOT NULL`, [appId]);
+    return rows;
+  }
+
+  await t.test('permanent errors end the job, including conflicts on a current session', async () => {
+    for (const status of [400, 403, 404, 409]) {
+      const id = 'failure-' + status;
+      await dm({ event: id, id });
+      const reject = async () => { throw new VelaError(status, 'private details', 'vela_http_' + status); };
+      const worker = deliveryWorker(pool, options, sessions, { ...vela, [status === 404 ? 'request' : 'submit']: reject });
+      const before = sends.length;
+      assert.equal(await worker(), true);
+      assert.equal(sends.length, before + 1);
+      assert.equal(JSON.parse(sends.at(-1).content).text, 'Request failed. See Personal Agent for details.');
+      assert.deepEqual(await pendingJobs(), []);
+    }
+  });
+
+  await t.test('waiting directs the owner to Personal Agent and stops polling', async () => {
+    for (const state of [{ status: 'waiting' }, { status: 'admitted', waiting: true }]) {
+      await dm({ event: state.status, id: state.status });
+      const worker = deliveryWorker(pool, options, sessions, { ...vela,
+        async request(id) { return { request: { ...requests.get(id), ...state } }; },
+      });
+      assert.equal(await worker(), true);
+      assert.match(JSON.parse(sends.at(-1).content).text, /needs your input in Personal Agent/);
+      assert.deepEqual(await pendingJobs(), []);
+    }
+  });
+
+  await t.test('retryable errors preserve the lease and a failed notice send never resubmits', async () => {
+    await dm({ event: 'quota', id: 'quota' });
+    let attempts = 0;
+    const worker = deliveryWorker(pool, options, sessions, { ...vela, async submit() {
+      attempts++;
+      if (attempts === 1) throw new VelaError(429, 'quota', 'vela_http_429', true);
+      throw new VelaError(400, 'invalid', 'vela_http_400');
+    } });
+    const before = sends.length;
+    await assert.rejects(worker(), /quota/);
+    assert.equal(sends.length, before);
+    const [{ id }] = await pendingJobs();
+    const retry = () => pool.query('UPDATE personal_agent.feishu_jobs SET available_at = now() WHERE id = $1', [id]);
+    await retry();
+    offline = true;
+    await assert.rejects(worker(), /Feishu API/);
+    offline = false;
+    await retry();
+    assert.equal(await worker(), true);
+    assert.equal(attempts, 2);
+    assert.deepEqual(sends.at(-1), sends.at(-2));
+    assert.deepEqual(await pendingJobs(), []);
+  });
 });
