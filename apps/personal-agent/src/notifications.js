@@ -53,7 +53,7 @@ async function verifiedEvent(req, secret) {
   return event;
 }
 
-export function callbackRoute(pool, { tenantId, agentId, callbackSecret }, vela) {
+export function callbackRoute(pool, { tenantId, agentId, callbackSecret, feishu, issuerId }, vela) {
   return async (req, res, url) => {
     if (url.pathname !== callbackPath || req.method !== 'POST') return false;
     if (!callbackSecret) throw new HttpError(404, 'route not found');
@@ -109,9 +109,16 @@ export function callbackRoute(pool, { tenantId, agentId, callbackSecret }, vela)
       if (!run || !terminal) return;
       await db.query("SELECT set_config('personal_agent.schedule_owner', $1, true)", [run.user_id]);
       const result = detail.status === 'completed' ? detail.answer : detail.failure;
-      await db.query(`INSERT INTO personal_agent.notifications (id, owner, schedule_id, vela_request_id, status, result)
-        VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (owner, vela_request_id) DO NOTHING`,
+      const inserted = await db.query(`INSERT INTO personal_agent.notifications (id, owner, schedule_id, vela_request_id, status, result)
+        VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (owner, vela_request_id) DO NOTHING RETURNING id`,
       [randomUUID(), run.user_id, run.schedule_id, velaId, detail.status, result == null ? null : JSON.stringify(result)]);
+      if (feishu && inserted.rowCount) {
+        const { rows: [user] } = await db.query('SELECT subject FROM personal_agent.users WHERE id = $1 AND issuer = $2',
+          [run.user_id, issuerId]);
+        const openId = feishu.bySubject.get(user?.subject);
+        if (openId) await db.query(`INSERT INTO personal_agent.feishu_jobs (id, app_id, open_id, owner, notification_id)
+          VALUES ($1, $2, $3, $4, $5)`, [randomUUID(), feishu.appId, openId, run.user_id, inserted.rows[0].id]);
+      }
     });
   }
 }
@@ -162,6 +169,10 @@ export function pruneNotifications(pool) {
       "SELECT pg_try_advisory_xact_lock(hashtext('vela-apps:personal-agent:notification-retention')) AS acquired");
     if (!acquired) return false;
     await db.query("SELECT set_config('personal_agent.notification_cleanup', 'on', true)");
+    for (const table of ['feishu_events', 'feishu_jobs']) {
+      await db.query(`DELETE FROM personal_agent.${table} WHERE ctid IN (
+        SELECT ctid FROM personal_agent.${table} WHERE created_at <= now() - interval '7 days' LIMIT 500)`);
+    }
     const notifications = await db.query(`WITH expired AS (
       SELECT id FROM personal_agent.notifications WHERE created_at <= now() - ${retention}
       ORDER BY created_at, id LIMIT $1

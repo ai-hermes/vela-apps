@@ -1,8 +1,9 @@
 import { Pool } from 'pg';
 import { createApp } from './app.js';
+import { configureFeishu, deliveryWorker } from './feishu.js';
 import { aggregatePattern, uuidPattern, webUrl } from './http.js';
 import { callbackPath, startNotificationRetention } from './notifications.js';
-import { createScheduler, startScheduler } from './scheduler.js';
+import { createScheduler, poll, startScheduler } from './scheduler.js';
 import { createSessions, migrate } from './store.js';
 import { createVela } from './vela.js';
 
@@ -17,6 +18,7 @@ const issuerId = required('PERSONAL_OIDC_ISSUER');
 const actorIssuer = required('PERSONAL_ACTOR_ISSUER');
 const options = {
   allowLoopback,
+  feishu: configureFeishu(process.env),
   publicUrl: webUrl(required('PERSONAL_PUBLIC_URL'), allowLoopback),
   issuerId, issuer: webUrl(issuerId, allowLoopback),
   clientId: required('PERSONAL_OIDC_CLIENT_ID'),
@@ -50,13 +52,14 @@ pool.on('error', (error) => console.error('personal-agent idle database connecti
 await migrate(pool);
 const server = createApp(pool, options);
 server.listen(port, process.env.HOST ?? '127.0.0.1', () => console.log(`personal-agent listening on ${server.address().port}`));
+const stopFeishu = options.feishu && poll(deliveryWorker(pool, options, createSessions(pool, options), createVela(options)));
 const stopNotificationRetention = startNotificationRetention(pool);
 const stopScheduler = options.callbackSecret ? startScheduler(createScheduler(pool, {
   ...options, callbackUrl: new URL(callbackPath, options.publicUrl).href,
 }, createSessions(pool, options), createVela(options))) : undefined;
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, async () => {
-    await Promise.all([stopScheduler?.(), stopNotificationRetention(), new Promise((done) => server.close(done))]);
+    await Promise.all([stopFeishu?.(), stopScheduler?.(), stopNotificationRetention(), new Promise((done) => server.close(done))]);
     await pool.end();
   });
 }

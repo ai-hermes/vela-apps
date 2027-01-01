@@ -186,3 +186,28 @@ DROP POLICY IF EXISTS notification_retention_delete ON personal_agent.notificati
 CREATE POLICY notification_retention_delete ON personal_agent.notifications FOR DELETE
   USING (current_setting('personal_agent.notification_cleanup', true) = 'on'
     AND created_at <= now() - interval '2160 hours');
+
+CREATE TABLE IF NOT EXISTS personal_agent.feishu_events (
+  app_id text NOT NULL,
+  event_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (app_id, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS personal_agent.feishu_jobs (
+  id uuid PRIMARY KEY,
+  app_id text NOT NULL,
+  open_id text NOT NULL,
+  owner uuid NOT NULL REFERENCES personal_agent.users(id),
+  message_id text,
+  aggregate_id text,
+  prompt text,
+  vela_id uuid,
+  notification_id uuid REFERENCES personal_agent.notifications(id) ON DELETE CASCADE,
+  available_at timestamptz DEFAULT now(),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (app_id, message_id),
+  UNIQUE (notification_id)
+);
+CREATE INDEX IF NOT EXISTS feishu_pending ON personal_agent.feishu_jobs(app_id, available_at)
+  WHERE available_at IS NOT NULL;

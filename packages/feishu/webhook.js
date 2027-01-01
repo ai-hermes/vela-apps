@@ -42,7 +42,7 @@ function decodeBody(rawBody, key, signed) {
   }
 }
 
-export function createFeishuWebhook({ encryptKey, verificationToken, store = new MemoryEventStore(), now = Date.now }) {
+export function createFeishuWebhook({ encryptKey, verificationToken, appId, store = new MemoryEventStore(), now = Date.now }) {
   if (!encryptKey || !verificationToken) throw new TypeError('Encrypt Key and Verification Token are required');
   const key = createHash('sha256').update(encryptKey).digest();
   const tokenHash = createHash('sha256').update(verificationToken).digest();
@@ -86,6 +86,7 @@ export function createFeishuWebhook({ encryptKey, verificationToken, store = new
         !body.event || typeof body.event !== 'object' || Array.isArray(body.event)) {
       throw new FeishuWebhookError('Invalid callback envelope');
     }
+    if (appId !== undefined && body.header.app_id !== appId) throw new FeishuWebhookError('Unexpected app');
     if (!await store.claim(eventId)) return { kind: 'duplicate', eventId };
     if (eventType === 'card.action.trigger') {
       const action = parseApprovalAction(body.event);
