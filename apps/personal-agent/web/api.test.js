@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createWriter, listNotifications, markNotification, replacementSession, sessionWasRotated, submitPrompt } from './api.ts';
+import { createWriter, deleteMemories, listMemories, listNotifications, markNotification, replacementSession,
+  searchMemories, sessionWasRotated, submitPrompt } from './api.ts';
 
 const original = { aggregateId: 'personal-original', retiredAt: null };
 const replacement = { aggregateId: 'personal-replacement', retiredAt: null };
@@ -103,6 +104,9 @@ const get = (path, reply) => ({ path, reply });
 const writeStep = (path, token, body, reply) => ({ path, token, body, reply });
 const cursorPath = (base, value) => value ? `${base}?${new URLSearchParams({ cursor: value })}` : base;
 const notificationsPath = (value) => cursorPath('/api/notifications', value);
+const memoriesPath = (value) => cursorPath('/api/memories', value);
+const memory = { id: '0d4a8f02-80c8-4641-9555-78ed6afbc6fe', collection: 'default', text: 'Alice likes espresso',
+  createdAt: '2027-01-01T00:00:00Z', expiresAt: '2027-01-31T00:00:00Z' };
 
 function mockWrite(t, steps) {
   const fetch = t.mock.method(globalThis, 'fetch', async (path, options) => {
@@ -140,4 +144,19 @@ test('a notification write retries a CSRF refresh with the same read intent', as
     writeStep(readPath, 'fresh', { read: true }, () => response({ notification: read })),
   ]);
   assert.deepEqual((await markNotification(createWriter('old'), notification.id, true)).notification, read);
+});
+
+test('memories client lists, searches and deletes with cursors', async (t) => {
+  mockWrite(t, [
+    get(memoriesPath(), () => response(page('memories', [memory], 'next'))),
+    get(memoriesPath('next'), () => response(page('memories', []))),
+    get('/api/memories/search?q=espresso', () => response(page('memories', [memory]))),
+    get('/api/memories/search?q=espresso&cursor=next', () => response(page('memories', []))),
+    writeStep('/api/memories/delete', 't', { ids: [memory.id] }, () => response({ deleted: 1 })),
+  ]);
+  assert.equal((await listMemories()).memories[0].id, memory.id);
+  assert.deepEqual(await listMemories('next'), page('memories', []));
+  assert.deepEqual(await searchMemories('espresso'), page('memories', [memory]));
+  assert.deepEqual(await searchMemories('espresso', 'next'), page('memories', []));
+  assert.deepEqual(await deleteMemories(createWriter('t'), [memory.id]), { deleted: 1 });
 });
