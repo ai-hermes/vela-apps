@@ -160,6 +160,13 @@ studio-editor:v0.38.0 --name <cluster>`. Otherwise publish to your registry
 and set the editor `image` to its digest. Apply `studio.yaml` before the editor
 manifest so the namespace, Studio Service and default-deny policy exist.
 
+The Studio BFF image also bakes the **Markdown → Docs converter**: Git plus a
+dependency-installed Open Artifacts checkout pinned to the same commit
+`09681343…` at `/opt/open-artifacts`, with `OPEN_ARTIFACTS_CHECKOUT` set in the
+image. D3 Markdown preparation needs no runtime fetch or extra provisioning;
+to use a different checkout, override `OPEN_ARTIFACTS_CHECKOUT` via
+`studio-config` (explicit process env wins over the bundle and the image ENV).
+
 ### Activating the editor (after [#14](https://github.com/ai-hermes/vela-apps/issues/14) / [#32](https://github.com/ai-hermes/vela-apps/pull/32))
 
 The split HTTPS + internal Service topology is supported by the packaged

@@ -112,10 +112,21 @@ jobs:
           context: .
           file: apps/studio/Dockerfile
           push: ${{ env.PUBLISH == 'true' }}
+          # Load into the local daemon so the Markdown converter check below
+          # can run the built image.
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=studio
           cache-to: type=gha,mode=max,scope=studio
+      - name: Verify Markdown → Docs converter inside the built image
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          image="$(printf '%s\n' "$IMAGE_TAGS" | head -n 1)"
+          docker run --rm \
+            --mount type=bind,src="$PWD/apps/studio/test/container-markdown-check.mjs",dst=/check.mjs,readonly \
+            "$image" node /check.mjs
       - name: Record published image digest
         if: env.PUBLISH == 'true'
         env:
