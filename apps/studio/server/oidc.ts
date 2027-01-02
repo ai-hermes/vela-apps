@@ -103,8 +103,9 @@ export function createOidc(db: Db, options: OidcOptions) {
       await db.transaction(async (client) => {
         // A browser replacing its login also loses capabilities bound to the prior session.
         if (cookie(req, SESSION)) await client.query('DELETE FROM oidc_sessions WHERE token_hash=$1', [oidcSessionHash(req)]);
+        // Personal Agent compares this with its configured ID Token issuer byte-for-byte.
         await client.query('INSERT INTO oidc_sessions(token_hash,subject,issuer,display_name,email,tenant_id,csrf_token,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',
-          [hash(value), claims.sub, issuer.href.replace(/\/$/, ''), typeof claims.name === 'string' ? claims.name : claims.sub,
+          [hash(value), claims.sub, claims.iss, typeof claims.name === 'string' ? claims.name : claims.sub,
             typeof claims.email === 'string' ? claims.email : null, options.tenantId, csrf, expiry.toISOString()]);
       });
       res.setHeader('Set-Cookie', [`${FLOW}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`,
