@@ -15,10 +15,11 @@ metadata:
   name: studio-editor
   namespace: vela-studio
 spec:
-  # At one replica the packaged loopback-only plugin rejects the public HTTPS
-  # Studio origin at startup and the pod crash-loops. Keep at 0 until #14
-  # separates the browser origin from the internal Studio callback URL.
-  replicas: 0
+  # One replica with the split HTTPS topology (#14/#32): the plugin uses
+  # STUDIO_PUBLIC_URL for browser launches and studioServiceOrigin for the
+  # internal grant callback. Requires STUDIO_DOCS_EDITOR=true on Studio and
+  # the Studio Service ClusterIP substituted into OA_PLUGINS below.
+  replicas: 1
   strategy:
     type: Recreate
   selector:
@@ -57,7 +58,7 @@ spec:
             # The callback needs a separate Studio Service ClusterIP on port 80.
             - name: OA_PLUGINS
               value: >-
-                [{"use":"/opt/vela/host-plugin.mjs","config":{"studioOrigin":"$(STUDIO_PUBLIC_URL)","secret":{"env":"STUDIO_DOCS_SECRET"}}}]
+                [{"use":"/opt/vela/host-plugin.mjs","config":{"studioOrigin":"$(STUDIO_PUBLIC_URL)","studioServiceOrigin":"http://REPLACE_WITH_STUDIO_SERVICE_CLUSTER_IP","secret":{"env":"STUDIO_DOCS_SECRET"}}}]
             - name: STUDIO_DOCS_SECRET
               valueFrom:
                 secretKeyRef:

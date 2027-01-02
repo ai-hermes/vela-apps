@@ -160,45 +160,36 @@ studio-editor:v0.38.0 --name <cluster>`. Otherwise publish to your registry
 and set the editor `image` to its digest. Apply `studio.yaml` before the editor
 manifest so the namespace, Studio Service and default-deny policy exist.
 
-### Activation depends on [#14](https://github.com/ai-hermes/vela-apps/issues/14)
+### Activating the editor (after [#14](https://github.com/ai-hermes/vela-apps/issues/14) / [#32](https://github.com/ai-hermes/vela-apps/pull/32))
 
-Keep the example at zero editor replicas until the Studio image and its
-packaged PoC plugin support the HTTPS and Service origins below.
+The split HTTPS + internal Service topology is supported by the packaged
+plugin and Studio BFF. The example starts at one replica; configure it as
+follows:
 
-- Stock `STUDIO_DOCS_POC=true` requires OIDC, `HOST=127.0.0.1`, a Studio
-  `http://127.0.0.1:<port>` origin matching the BFF listener, and a distinct
-  `http://localhost:<port>` editor origin. Setting it in `studio.yaml` with
-  the HTTPS example and `HOST=0.0.0.0` prevents Studio from starting.
-- The packaged plugin rejects the manifest's public HTTPS `studioOrigin`
-  during startup, so scaling to one causes the editor pod to crash-loop.
-  The plugin uses `studioOrigin` for the launch form's `Origin` check,
-  browser return links, and `POST /api/studio/docs-editor-access`. The
-  editor policy excludes DNS egress and permits egress only to Studio pods,
-  which blocks a callback through the public Ingress hostname. #14 must
-  provide a separate callback URL using the Studio Service ClusterIP on
-  port 80, while preserving the public HTTPS origin for browser traffic.
-  Update the endpoint if the Service is recreated with a different IP.
-- Studio currently uses `STUDIO_DOCS_EDITOR_ORIGIN` for both the browser
-  launch and BFF ZIP import/export. #14 must keep the public HTTPS origin
-  for launches and let the BFF send ZIP traffic to
-  `http://studio-editor.vela-studio.svc.cluster.local:4900` with the editor's
-  public host identity and origin. The upstream host validates the request
-  host and origin even on the cluster network.
-
-The current [#14 implementation in PR #32](https://github.com/ai-hermes/vela-apps/pull/32)
-is unmerged. It adds HTTPS origin validation and still uses those same
-origins for editor callbacks and BFF ZIP requests. Activation requires both
-internal URLs to be configurable independently of the browser origins.
-
-Once those contracts are available, update the bundle and `OA_PLUGINS` with
-the configuration names supplied by #14, set up OIDC and its egress, and
-set the editor replica count to one. Create `STUDIO_DOCS_SECRET` in
-`studio-secrets` with `openssl rand -hex 32`. Both workloads read that key
-individually. Create `studio-editor-signing` with a separate
-`OA_SIGNING_KEYS` value (generate with `openssl rand -hex 32`). Keep both
-Secrets in the deployment's secret store. Restart both workloads together
-after changing the shared secret. The editor pod receives the bridge and
-editor signing keys only.
+- Studio bundle (`studio-bundle`): `STUDIO_DOCS_EDITOR=true`,
+  `STUDIO_DOCS_EDITOR_ORIGIN=https://<editor-origin>` (public browser
+  origin), `STUDIO_DOCS_EDITOR_SERVICE_ORIGIN=http://studio-editor.vela-studio.svc.cluster.local:4900`
+  (BFF ZIP import/export and snapshot reads over the cluster network), and
+  `STUDIO_DOCS_SECRET` in `studio-secrets` (`openssl rand -hex 32`).
+- Editor: set `OA_APP_ORIGIN`, `OA_CONTENT_ORIGIN` and `OA_FRAME_ANCESTORS`
+  to the public HTTPS origins; keep `OA_TRUST_PROXY=1`. The plugin
+  `OA_PLUGINS` config needs `studioOrigin` (public Studio origin) and
+  `studioServiceOrigin` = `http://<studio-service-clusterIP>` — port 80 is
+  the HTTP default and must be omitted (`URL.origin` strips `:80`, so an
+  explicit `:80` fails the plugin's validation). Update the ClusterIP if the
+  Studio Service is recreated. The editor policy excludes DNS egress, so
+  this internal callback uses the Service IP, not its DNS name.
+- Content origin must be on a different registrable domain from the editor
+  app origin (the host rejects same-site content origins; use a separate
+  domain for `*.content.<domain>`), or set `OA_CONTENT_SAME_SITE=true` and
+  accept the weaker isolation described in the PoC README.
+- Create `studio-editor-signing` with a separate `OA_SIGNING_KEYS` value
+  (`openssl rand -hex 32`). Both workloads read `STUDIO_DOCS_SECRET`
+  individually; the editor pod receives the bridge and editor signing keys
+  only. Restart both workloads together after changing the shared secret.
+- OIDC: the Studio BFF must reach its `STUDIO_OIDC_ISSUER` (allow egress to
+  the issuer host or route it through the TLS gateway) and trust its
+  certificate (`NODE_EXTRA_CA_CERTS` for a lab CA).
 
 Use a CNI that enforces NetworkPolicy. Match `ingressClassName`, the
 controller namespace and pod labels in the two example manifests to your
@@ -208,12 +199,10 @@ selects the callback path because NetworkPolicy filters peers and ports.
 The base DNS policy excludes the editor. If the controller has default-deny
 egress in its own namespace, allow its connections to both Services there.
 
-Keep kind/minikube acceptance open until a disposable cluster with an
-enforcing CNI passes the HTTPS launch, edit and ZIP round-trip through the
-example routes. Verify that the editor callback and BFF ZIP requests reach
-their internal Services, the Ingress controller reaches the permitted pods,
-and the policies block traffic from unrelated pods and editor egress to
-DNS and the Ingress controller.
+Verify the HTTPS launch, edit and ZIP round-trip through the example routes:
+the editor callback and BFF ZIP requests reach their internal Services, the
+Ingress controller reaches the permitted pods, and the policies block traffic
+from unrelated pods and editor egress to DNS and the Ingress controller.
 
 ### Domains and TLS
 
