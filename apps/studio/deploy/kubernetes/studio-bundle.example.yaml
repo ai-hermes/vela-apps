@@ -18,7 +18,8 @@
 #   kubectl --context kind-substrate -n vela-studio rollout restart deployment/studio
 #
 # Do NOT put secrets here (ConfigMaps are not encrypted): keep
-# STUDIO_OIDC_CLIENT_SECRET and the tenant key in Secret `studio-secrets`.
+# STUDIO_OIDC_CLIENT_SECRET, PERSONAL_AGENT_STUDIO_TOKEN and the tenant key in
+# Secret `studio-secrets`.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -34,5 +35,6 @@ data:
       "STUDIO_VELA_TENANT_ID": "vela",
       "STUDIO_OIDC_ALLOWED_EMAILS": "ops@example.com,alice@example.com",
       "STUDIO_OIDC_ALLOWED_GROUPS": "vela-operators",
-      "VELA_CONTROL_URL": "http://control-plane.vela-control-plane.svc.cluster.local:8080"
+      "VELA_CONTROL_URL": "http://control-plane.vela-control-plane.svc.cluster.local:8080",
+      "PERSONAL_AGENT_URL": "https://personal.example.com"
     }

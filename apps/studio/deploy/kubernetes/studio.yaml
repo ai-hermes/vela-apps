@@ -247,6 +247,15 @@ spec:
                   name: studio-secrets
                   key: STUDIO_DOCS_SECRET
                   optional: true
+            # Optional: read-only Personal Agent session bridge (OIDC mode).
+            # PERSONAL_AGENT_URL is non-secret (bundle/config); this shared
+            # token must equal Personal Agent's PERSONAL_STUDIO_TOKEN.
+            - name: PERSONAL_AGENT_STUDIO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: studio-secrets
+                  key: PERSONAL_AGENT_STUDIO_TOKEN
+                  optional: true
           ports:
             - name: http
               containerPort: 8787

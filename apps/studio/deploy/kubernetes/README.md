@@ -116,6 +116,61 @@ the Service on 80/8787 for a future gateway/Ingress front door.
   through the BFF without stripping `/api`. See
   [`../dex/README.md`](../dex/README.md).
 
+## Personal Agent (read-only sessions)
+
+In OIDC mode Studio can show each user's [Personal Agent](../../../personal-agent/README.md)
+sessions (list + request history) through a read-only server-to-server bridge
+(`/api/studio/personal/sessions[...]`). Without a working pair the page returns
+`503 Personal Agent is not configured`, so configure both sides together:
+
+1. **Minimal Studio configuration.** Set the non-secret base URL in the
+   `studio-bundle` ConfigMap (`PERSONAL_AGENT_URL`, HTTPS) and the shared token
+   in Secret `studio-secrets` (`PERSONAL_AGENT_STUDIO_TOKEN`, 32–512 bytes).
+   `studio.yaml` already injects the token from the Secret (optional); apply
+   the examples and restart Studio:
+
+   ```bash
+   kubectl --context kind-substrate apply -f studio-bundle.example.yaml
+   kubectl --context kind-substrate -n vela-studio create secret generic studio-secrets \
+     --from-literal=PERSONAL_AGENT_STUDIO_TOKEN="$(openssl rand -hex 32)" \
+     --dry-run=client -o yaml | kubectl --context kind-substrate apply -f -  # merge with existing keys
+   kubectl --context kind-substrate -n vela-studio rollout restart deployment/studio
+   ```
+
+   `PERSONAL_AGENT_STUDIO_TOKEN` must equal Personal Agent's
+   `PERSONAL_STUDIO_TOKEN`, and Personal Agent's `PERSONAL_OIDC_ISSUER` must
+   equal Studio's `STUDIO_OIDC_ISSUER` byte-for-byte (Studio forwards its
+   verified issuer + subject; the issuer is the cross-check that the subject
+   came from the same provider). Secrets never reach the browser.
+
+2. **Prerequisites on the Personal Agent side.** The app must be deployed
+   (independent PostgreSQL with a non-superuser role, `personal_agent` schema
+   with RLS), registered with Dex as a confidential OIDC client (PKCE S256,
+   `client_secret_post`, redirect `${PERSONAL_PUBLIC_URL}/auth/callback`), and
+   wired to a dedicated Vela Agent (`isolationPolicy: dedicated`, `VELA_PERSONAL_AGENT_ID`)
+   with the Actor/MCP egress described in
+   [`apps/personal-agent/README.md`](../../../personal-agent/README.md).
+
+3. **Egress.** `allow-studio-egress` only opens DNS, the Studio PostgreSQL and
+   the control-plane API. The Studio pod must also reach `PERSONAL_AGENT_URL`
+   over HTTPS and trust its certificate (`NODE_EXTRA_CA_CERTS` for a lab CA);
+   for an in-cluster Personal Agent service add a `to:` rule for its pods/port
+   to `allow-studio-egress`.
+
+4. **Verify prerequisites.** Run the read-only deployment prerequisite
+   check; it exits non-zero listing every blocker (missing URL, missing or
+   mismatched token, unreachable Personal Agent, undeployed workload) and
+   never prints secret values:
+
+   ```bash
+   python3 apps/studio/deploy/kubernetes/check-personal-agent-prerequisites.py
+   ```
+
+   Once the pair is configured, run the repeatable dual-user acceptance script
+   `apps/studio/test/acceptance/personal-agent-isolation.mjs` (live-lab and
+   local-fixture modes; see its header) to verify alice/bob session lists and
+   detail, memory read/write isolation, and cross-user access denial.
+
 ## Third-party configuration / bundle
 
 Studio reads environment-specific configuration at runtime, so nothing has to
