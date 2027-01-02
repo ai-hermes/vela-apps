@@ -10,7 +10,6 @@ import {
   type VelaRequest,
 } from '@/api/types';
 import {
-  NEW_CHAT_KEY,
   agentFromVela,
   effectiveModel,
   formatTimestamp,
@@ -19,9 +18,11 @@ import {
   groupSessions,
   hydrateProducedArtifacts,
   newAggregateId,
+  newChatKey,
   newRequestId,
   parseModelCatalog,
   progressBlocks,
+  sameModel,
   sessionFromRequests,
   sessionStatus,
   terminalBlocks,
@@ -51,7 +52,7 @@ interface ChatState {
   loadSession: (sessionId: string) => Promise<void>;
   startSession: (prompt: string, agentId: string) => Promise<string>;
   sendInSession: (sessionId: string, prompt: string) => Promise<void>;
-  ensureModelCatalog: (agentId: string) => Promise<void>;
+  ensureModelCatalog: (agentId: string, force?: boolean) => Promise<void>;
   setSelectedModel: (conversationKey: string, model: ModelRef | null) => void;
   removeSession: (sessionId: string) => void;
   abort: () => void;
@@ -166,6 +167,33 @@ export const useChatStore = create<ChatState>((set, get) => {
     }));
   };
 
+  /**
+   * 400 model not allowed / model selection not supported 说明服务端允许集合或
+   * runtime 能力已变化：失效目录缓存并刷新，清掉被拒的失效选择使其回到当前默认。
+   * 不自动重发消息（避免死循环）。返回是否命中了目录类拒绝。
+   */
+  const invalidateModelCatalog = (
+    agentId: string,
+    conversationKeys: string[],
+    rejectedModel: ModelRef | null | undefined,
+    message: string,
+  ): boolean => {
+    if (message !== 'model not allowed' && message !== 'model selection not supported') {
+      return false;
+    }
+    set((state) => {
+      const modelCatalogs = { ...state.modelCatalogs };
+      delete modelCatalogs[agentId];
+      const selectedModels = { ...state.selectedModels };
+      for (const key of conversationKeys) {
+        if (selectedModels[key] && sameModel(selectedModels[key], rejectedModel)) delete selectedModels[key];
+      }
+      return { modelCatalogs, selectedModels };
+    });
+    void get().ensureModelCatalog(agentId, true);
+    return true;
+  };
+
 
   const runVela = async (
     sessionId: string,
@@ -175,6 +203,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     prompt: string,
     preResolvedRequest?: VelaRequest,
     model?: ModelRef | null,
+    onSubmitted?: () => void,
   ) => {
     controller?.abort();
     controller = new AbortController();
@@ -193,6 +222,7 @@ export const useChatStore = create<ChatState>((set, get) => {
             requestId: newRequestId(),
             ...(model ? { model } : {}),
           });
+      onSubmitted?.();
 
       if (isTerminalStatus(request.status)) {
         finish(request);
@@ -209,6 +239,7 @@ export const useChatStore = create<ChatState>((set, get) => {
           [...getLast(), { type: 'notice', id: 'submit-error', text: `提交失败：${message}`, tone: 'warning' }],
           'error',
         );
+        invalidateModelCatalog(agentId, [sessionId, newChatKey(agentId)], model, message);
         set({ error: message });
         return;
       }
@@ -425,12 +456,17 @@ export const useChatStore = create<ChatState>((set, get) => {
     startSession: async (prompt, agentId) => {
       const oidc = useAuthStore.getState().oidc;
       const catalog = get().modelCatalogs[agentId];
-      const model = effectiveModel(catalog, get().selectedModels[NEW_CHAT_KEY]);
+      const tempKey = newChatKey(agentId);
+      const model = effectiveModel(catalog, get().selectedModels[tempKey]);
+      // 成功创建会话后：清空新会话的临时选择，并把本次选择记到该会话上。
+      // 失败时不调用，保留临时选择供用户重试。
       const rememberModel = (conversationId: string) => {
-        if (!model) return;
-        set((state) => ({
-          selectedModels: { ...state.selectedModels, [conversationId]: model },
-        }));
+        set((state) => {
+          const selectedModels = { ...state.selectedModels };
+          delete selectedModels[tempKey];
+          if (model) selectedModels[conversationId] = model;
+          return { selectedModels };
+        });
       };
 
       // OIDC：aggregateId 由 BFF 分配并登记归属，提交先拿到 request 再建会话。
@@ -445,6 +481,9 @@ export const useChatStore = create<ChatState>((set, get) => {
             })
           ).request;
         } catch (error) {
+          if (error instanceof ApiError && error.status === 400) {
+            invalidateModelCatalog(agentId, [tempKey], model, error.message);
+          }
           set({ error: errorText(error) });
           throw error;
         }
@@ -467,7 +506,6 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
 
       const aggregateId = newAggregateId();
-      rememberModel(aggregateId);
       const session: Session = {
         id: aggregateId,
         aggregateId,
@@ -480,7 +518,16 @@ export const useChatStore = create<ChatState>((set, get) => {
       };
       set((state) => ({ sessions: [session, ...state.sessions] }));
       const messageId = appendTurn(aggregateId, prompt);
-      void runVela(aggregateId, messageId, agentId, aggregateId, prompt, undefined, model);
+      void runVela(
+        aggregateId,
+        messageId,
+        agentId,
+        aggregateId,
+        prompt,
+        undefined,
+        model,
+        () => rememberModel(aggregateId),
+      );
       return aggregateId;
     },
 
@@ -501,20 +548,24 @@ export const useChatStore = create<ChatState>((set, get) => {
       );
     },
 
-    ensureModelCatalog: async (agentId) => {
-      if (get().modelCatalogs[agentId] || loadingCatalogs.has(agentId)) return;
+    ensureModelCatalog: async (agentId, force = false) => {
+      if (!force && get().modelCatalogs[agentId]) return;
+      if (loadingCatalogs.has(agentId)) return;
       loadingCatalogs.add(agentId);
       try {
         const catalog = parseModelCatalog(await getAgentModels(agentId));
         set((state) => ({ modelCatalogs: { ...state.modelCatalogs, [agentId]: catalog } }));
-      } catch {
-        // 旧版控制面没有该接口（404）或暂时不可用：按不可选择处理，不影响对话。
-        set((state) => ({
-          modelCatalogs: {
-            ...state.modelCatalogs,
-            [agentId]: { selectable: false, models: [], default: null },
-          },
-        }));
+      } catch (error) {
+        // 404 = 旧版控制面没有该接口：缓存为不可选择（兼容旧行为）。
+        // 其余（网络错误、5xx 等）是暂时错误，不缓存，下次 ensure 可恢复。
+        if (error instanceof ApiError && error.status === 404) {
+          set((state) => ({
+            modelCatalogs: {
+              ...state.modelCatalogs,
+              [agentId]: { selectable: false, models: [], default: null },
+            },
+          }));
+        }
       } finally {
         loadingCatalogs.delete(agentId);
       }

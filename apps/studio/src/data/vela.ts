@@ -80,8 +80,10 @@ export function formatArtifactSize(size: number | undefined): string {
   return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${unit}`;
 }
 
-/** 新会话在用户选定模型、但会话（aggregateId）尚未创建时使用的记忆键。 */
-export const NEW_CHAT_KEY = '__new__';
+/** 新会话在用户选定模型、但会话（aggregateId）尚未创建时使用的记忆键（按 Agent 隔离）。 */
+export function newChatKey(agentId: string): string {
+  return `__new__:${agentId}`;
+}
 
 export function isModelRef(value: unknown): value is ModelRef {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;

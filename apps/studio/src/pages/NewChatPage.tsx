@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import type { PromptTemplate } from '@/data/types';
 import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
-import { NEW_CHAT_KEY, effectiveModel } from '@/data/vela';
+import { effectiveModel, newChatKey } from '@/data/vela';
 import { Hero } from '@/components/chat/Hero';
 import { PromptComposer } from '@/components/chat/PromptComposer';
 import { TemplateSection } from '@/components/chat/TemplateSection';
@@ -24,7 +24,9 @@ export function NewChatPage() {
 
   const agent = agents.find((item) => item.id === agentId) ?? agents[0];
   const catalog = useChatStore((s) => (agent ? s.modelCatalogs[agent.id] : undefined));
-  const rememberedModel = useChatStore((s) => s.selectedModels[NEW_CHAT_KEY]);
+  const rememberedModel = useChatStore((s) =>
+    agent ? s.selectedModels[newChatKey(agent.id)] : undefined,
+  );
   const models = catalog?.selectable ? catalog.models : [];
   const selectedModel = effectiveModel(catalog, rememberedModel);
 
@@ -85,7 +87,9 @@ export function NewChatPage() {
             onModeChange={setMode}
             models={models}
             selectedModel={selectedModel}
-            onModelChange={(model) => setSelectedModel(NEW_CHAT_KEY, model)}
+            onModelChange={(model) => {
+              if (agent) setSelectedModel(newChatKey(agent.id), model);
+            }}
           />
         </div>
       </div>
