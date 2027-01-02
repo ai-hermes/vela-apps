@@ -75,6 +75,8 @@ jobs:
           npm ci --prefix "$checkout"
           printf 'OPEN_ARTIFACTS_CHECKOUT=%s\n' "$checkout" >> "$GITHUB_ENV"
       - run: pnpm test
+      - name: Personal Agent acceptance regression (local synthetic)
+        run: node --test test/acceptance/personal-agent-isolation.test.mjs
 
   image:
     name: Studio OCI image
