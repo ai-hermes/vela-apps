@@ -1,22 +1,28 @@
 import { create } from 'zustand';
-import { ApiError, getRequest, listAgents, listRequests, submitRequest } from '@/api/client';
+import { ApiError, getAgentModels, getRequest, listAgents, listRequests, submitRequest } from '@/api/client';
 import { streamRequestEvents } from '@/api/sse';
 import {
   isTerminalStatus,
+  type AgentModelCatalog,
+  type ModelRef,
   type ProgressSnapshot,
   type ProgressTool,
   type VelaRequest,
 } from '@/api/types';
 import {
   agentFromVela,
+  effectiveModel,
   formatTimestamp,
   mergeTools,
   pendingBlocks,
   groupSessions,
   hydrateProducedArtifacts,
   newAggregateId,
+  newChatKey,
   newRequestId,
+  parseModelCatalog,
   progressBlocks,
+  sameModel,
   sessionFromRequests,
   sessionStatus,
   terminalBlocks,
@@ -35,6 +41,10 @@ interface ChatState {
   streamingSessionId: string | null;
   loadingSessionId: string | null;
   error: string | null;
+  /** 每个 Agent 的模型目录（GET /v1/agents/:agentId/models）。 */
+  modelCatalogs: Record<string, AgentModelCatalog>;
+  /** 会话记住的模型选择（键为 aggregateId；新会话用 NEW_CHAT_KEY）。 */
+  selectedModels: Record<string, ModelRef>;
 
   init: () => Promise<void>;
   setMode: (mode: DataSourceMode) => Promise<void>;
@@ -42,6 +52,8 @@ interface ChatState {
   loadSession: (sessionId: string) => Promise<void>;
   startSession: (prompt: string, agentId: string) => Promise<string>;
   sendInSession: (sessionId: string, prompt: string) => Promise<void>;
+  ensureModelCatalog: (agentId: string, force?: boolean) => Promise<void>;
+  setSelectedModel: (conversationKey: string, model: ModelRef | null) => void;
   removeSession: (sessionId: string) => void;
   abort: () => void;
 }
@@ -49,6 +61,7 @@ interface ChatState {
 let controller: AbortController | null = null;
 const activeStreams = new Map<string, AbortController>();
 const loadingSessions = new Set<string>();
+const loadingCatalogs = new Set<string>();
 
 function uid(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 9)}`;
@@ -154,6 +167,33 @@ export const useChatStore = create<ChatState>((set, get) => {
     }));
   };
 
+  /**
+   * 400 model not allowed / model selection not supported 说明服务端允许集合或
+   * runtime 能力已变化：失效目录缓存并刷新，清掉被拒的失效选择使其回到当前默认。
+   * 不自动重发消息（避免死循环）。返回是否命中了目录类拒绝。
+   */
+  const invalidateModelCatalog = (
+    agentId: string,
+    conversationKeys: string[],
+    rejectedModel: ModelRef | null | undefined,
+    message: string,
+  ): boolean => {
+    if (message !== 'model not allowed' && message !== 'model selection not supported') {
+      return false;
+    }
+    set((state) => {
+      const modelCatalogs = { ...state.modelCatalogs };
+      delete modelCatalogs[agentId];
+      const selectedModels = { ...state.selectedModels };
+      for (const key of conversationKeys) {
+        if (selectedModels[key] && sameModel(selectedModels[key], rejectedModel)) delete selectedModels[key];
+      }
+      return { modelCatalogs, selectedModels };
+    });
+    void get().ensureModelCatalog(agentId, true);
+    return true;
+  };
+
 
   const runVela = async (
     sessionId: string,
@@ -162,6 +202,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     aggregateId: string,
     prompt: string,
     preResolvedRequest?: VelaRequest,
+    model?: ModelRef | null,
+    onSubmitted?: () => void,
   ) => {
     controller?.abort();
     controller = new AbortController();
@@ -178,7 +220,9 @@ export const useChatStore = create<ChatState>((set, get) => {
             prompt,
             aggregateId,
             requestId: newRequestId(),
+            ...(model ? { model } : {}),
           });
+      onSubmitted?.();
 
       if (isTerminalStatus(request.status)) {
         finish(request);
@@ -188,6 +232,17 @@ export const useChatStore = create<ChatState>((set, get) => {
       applyBlocks(pendingBlocks(request), 'streaming');
       await followRequest(sessionId, messageId, request.id, signal);
     } catch (error) {
+      if (error instanceof ApiError && error.status === 400) {
+        // 提交被控制面拒绝（如 model not allowed / model selection not supported）：在对话内联展示。
+        const message = error.message;
+        applyBlocks(
+          [...getLast(), { type: 'notice', id: 'submit-error', text: `提交失败：${message}`, tone: 'warning' }],
+          'error',
+        );
+        invalidateModelCatalog(agentId, [sessionId, newChatKey(agentId)], model, message);
+        set({ error: message });
+        return;
+      }
       handleStreamError(sessionId, messageId, error, getLast());
     } finally {
       clearStreaming(sessionId);
@@ -322,6 +377,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     streamingSessionId: null,
     loadingSessionId: null,
     error: null,
+    modelCatalogs: {},
+    selectedModels: {},
 
     init: async () => {
       await useAuthStore.getState().refreshSession();
@@ -398,17 +455,40 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     startSession: async (prompt, agentId) => {
       const oidc = useAuthStore.getState().oidc;
+      const catalog = get().modelCatalogs[agentId];
+      const tempKey = newChatKey(agentId);
+      const model = effectiveModel(catalog, get().selectedModels[tempKey]);
+      // 成功创建会话后：清空新会话的临时选择，并把本次选择记到该会话上。
+      // 失败时不调用，保留临时选择供用户重试。
+      const rememberModel = (conversationId: string) => {
+        set((state) => {
+          const selectedModels = { ...state.selectedModels };
+          delete selectedModels[tempKey];
+          if (model) selectedModels[conversationId] = model;
+          return { selectedModels };
+        });
+      };
 
       // OIDC：aggregateId 由 BFF 分配并登记归属，提交先拿到 request 再建会话。
       if (oidc) {
         let request: VelaRequest;
         try {
-          request = (await submitRequest(agentId, { prompt, requestId: newRequestId() })).request;
+          request = (
+            await submitRequest(agentId, {
+              prompt,
+              requestId: newRequestId(),
+              ...(model ? { model } : {}),
+            })
+          ).request;
         } catch (error) {
+          if (error instanceof ApiError && error.status === 400) {
+            invalidateModelCatalog(agentId, [tempKey], model, error.message);
+          }
           set({ error: errorText(error) });
           throw error;
         }
         const aggregateId = request.aggregateId || request.id;
+        rememberModel(aggregateId);
         const session: Session = {
           id: aggregateId,
           aggregateId,
@@ -438,13 +518,24 @@ export const useChatStore = create<ChatState>((set, get) => {
       };
       set((state) => ({ sessions: [session, ...state.sessions] }));
       const messageId = appendTurn(aggregateId, prompt);
-      void runVela(aggregateId, messageId, agentId, aggregateId, prompt);
+      void runVela(
+        aggregateId,
+        messageId,
+        agentId,
+        aggregateId,
+        prompt,
+        undefined,
+        model,
+        () => rememberModel(aggregateId),
+      );
       return aggregateId;
     },
 
     sendInSession: async (sessionId, prompt) => {
       const session = get().sessions.find((item) => item.id === sessionId);
       if (!session) return;
+      const catalog = get().modelCatalogs[session.agentId];
+      const model = effectiveModel(catalog, get().selectedModels[sessionId]);
       const messageId = appendTurn(sessionId, prompt);
       void runVela(
         sessionId,
@@ -452,7 +543,41 @@ export const useChatStore = create<ChatState>((set, get) => {
         session.agentId,
         session.aggregateId ?? sessionId,
         prompt,
+        undefined,
+        model,
       );
+    },
+
+    ensureModelCatalog: async (agentId, force = false) => {
+      if (!force && get().modelCatalogs[agentId]) return;
+      if (loadingCatalogs.has(agentId)) return;
+      loadingCatalogs.add(agentId);
+      try {
+        const catalog = parseModelCatalog(await getAgentModels(agentId));
+        set((state) => ({ modelCatalogs: { ...state.modelCatalogs, [agentId]: catalog } }));
+      } catch (error) {
+        // 404 = 旧版控制面没有该接口：缓存为不可选择（兼容旧行为）。
+        // 其余（网络错误、5xx 等）是暂时错误，不缓存，下次 ensure 可恢复。
+        if (error instanceof ApiError && error.status === 404) {
+          set((state) => ({
+            modelCatalogs: {
+              ...state.modelCatalogs,
+              [agentId]: { selectable: false, models: [], default: null },
+            },
+          }));
+        }
+      } finally {
+        loadingCatalogs.delete(agentId);
+      }
+    },
+
+    setSelectedModel: (conversationKey, model) => {
+      set((state) => {
+        const next = { ...state.selectedModels };
+        if (model) next[conversationKey] = model;
+        else delete next[conversationKey];
+        return { selectedModels: next };
+      });
     },
 
     removeSession: (sessionId) => {

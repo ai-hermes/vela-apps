@@ -4,6 +4,7 @@ import { Bookmark, ChevronDown } from 'lucide-react';
 import { toast } from 'sonner';
 import { useChatStore } from '@/stores/chat';
 import { useStudio } from '@/stores/studio';
+import { effectiveModel } from '@/data/vela';
 import { MessageList } from '@/components/chat/MessageList';
 import { PromptComposer } from '@/components/chat/PromptComposer';
 import { Button } from '@/components/ui/button';
@@ -18,6 +19,10 @@ export function SessionPage() {
   const loadSession = useChatStore((s) => s.loadSession);
   const sendInSession = useChatStore((s) => s.sendInSession);
   const abort = useChatStore((s) => s.abort);
+  const catalog = useChatStore((s) => (session ? s.modelCatalogs[session.agentId] : undefined));
+  const rememberedModel = useChatStore((s) => (id ? s.selectedModels[id] : undefined));
+  const ensureModelCatalog = useChatStore((s) => s.ensureModelCatalog);
+  const setSelectedModel = useChatStore((s) => s.setSelectedModel);
 
   const [value, setValue] = useState('');
   const [promptMode, setPromptMode] = useState('auto');
@@ -27,6 +32,12 @@ export function SessionPage() {
 
   const messageCount = session?.messages.length ?? 0;
   const contentRef = useRef<HTMLDivElement>(null);
+  const models = catalog?.selectable ? catalog.models : [];
+  const selectedModel = effectiveModel(catalog, rememberedModel);
+
+  useEffect(() => {
+    if (session?.agentId) void ensureModelCatalog(session.agentId);
+  }, [session?.agentId, ensureModelCatalog]);
 
   // Vela 模式：进入会话时按 aggregateId 拉取完整对话
   useEffect(() => {
@@ -164,6 +175,9 @@ export function SessionPage() {
             streaming={streaming}
             mode={promptMode}
             onModeChange={setPromptMode}
+            models={models}
+            selectedModel={selectedModel}
+            onModelChange={(model) => setSelectedModel(session.id, model)}
           />
         </div>
       </div>

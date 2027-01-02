@@ -1,6 +1,7 @@
 import type {
   AdminLoginResponse,
   AgentListResponse,
+  AgentModelCatalog,
   LogoutScope,
   RequestListQuery,
   RequestListResponse,
@@ -195,10 +196,17 @@ export function submitRequest(
   const body: SubmitRequestInput = { prompt: input.prompt };
   if (input.aggregateId) body.aggregateId = input.aggregateId;
   if (input.requestId) body.requestId = input.requestId;
+  if (input.model) body.model = input.model;
   return apiFetch<SubmitRequestResponse>(`/v1/agents/${encodeURIComponent(agentId)}/requests`, {
     method: 'POST',
     auth: 'tenant',
     body,
+  });
+}
+
+export function getAgentModels(agentId: string): Promise<AgentModelCatalog> {
+  return apiFetch<AgentModelCatalog>(`/v1/agents/${encodeURIComponent(agentId)}/models`, {
+    auth: 'tenant',
   });
 }
 

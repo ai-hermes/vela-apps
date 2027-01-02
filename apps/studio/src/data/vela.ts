@@ -1,4 +1,6 @@
 import type {
+  AgentModelCatalog,
+  ModelRef,
   ProducedArtifact,
   ProgressSnapshot,
   ProgressTool,
@@ -76,6 +78,54 @@ export function formatArtifactSize(size: number | undefined): string {
     unit = next;
   }
   return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${unit}`;
+}
+
+/** 新会话在用户选定模型、但会话（aggregateId）尚未创建时使用的记忆键（按 Agent 隔离）。 */
+export function newChatKey(agentId: string): string {
+  return `__new__:${agentId}`;
+}
+
+export function isModelRef(value: unknown): value is ModelRef {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.provider === 'string' && record.provider.trim() !== '' &&
+    typeof record.id === 'string' && record.id.trim() !== ''
+  );
+}
+
+export function sameModel(a: ModelRef | null | undefined, b: ModelRef | null | undefined): boolean {
+  if (!a || !b) return false;
+  return a.provider === b.provider && a.id === b.id;
+}
+
+export function modelRefLabel(model: ModelRef): string {
+  return `${model.provider} / ${model.id}`;
+}
+
+/** 规范化 `GET /v1/agents/:agentId/models` 响应；畸形响应按不可选择处理。 */
+export function parseModelCatalog(payload: unknown): AgentModelCatalog {
+  const off: AgentModelCatalog = { selectable: false, models: [], default: null };
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return off;
+  const record = payload as Record<string, unknown>;
+  if (record.selectable !== true || !Array.isArray(record.models)) return off;
+  const models = record.models.filter(isModelRef).map((item) => ({ provider: item.provider, id: item.id }));
+  if (models.length === 0) return off;
+  const candidate = isModelRef(record.default)
+    ? { provider: record.default.provider, id: record.default.id }
+    : null;
+  const fallback = candidate && models.some((item) => sameModel(item, candidate)) ? candidate : null;
+  return { selectable: true, models, default: fallback };
+}
+
+/** 会话当前选中的模型：优先记住的上一选择（仍被允许时），否则默认模型。 */
+export function effectiveModel(
+  catalog: AgentModelCatalog | null | undefined,
+  remembered: ModelRef | null | undefined,
+): ModelRef | null {
+  if (!catalog?.selectable) return null;
+  if (remembered && catalog.models.some((item) => sameModel(item, remembered))) return remembered;
+  return catalog.default;
 }
 
 export function agentFromVela(agent: VelaAgent, index = 0): Agent {
@@ -188,11 +238,14 @@ export function terminalBlocks(request: VelaRequest, previous: Block[] = []): Bl
       markdown: request.answer.text,
       done: true,
     });
-    if (request.answer.model || request.answer.provider) {
+    // 回复上展示实际使用的模型：Request.model 是准入时固定的有效模型，旧响应退回 answer 字段。
+    const provider = request.model?.provider ?? request.answer.provider;
+    const modelId = request.model?.id ?? request.answer.model;
+    if (provider || modelId) {
       blocks.push({
         type: 'disclaimer',
         id: 'disclaimer',
-        text: `由 ${request.answer.provider ?? '未知提供方'} / ${request.answer.model ?? '未知模型'} 生成。`,
+        text: `由 ${provider ?? '未知提供方'} / ${modelId ?? '未知模型'} 生成。`,
       });
     }
     blocks.push(...artifactBlocks);

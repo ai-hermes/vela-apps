@@ -24,6 +24,19 @@ export interface Answer {
   model?: string;
 }
 
+/** 具体模型引用（docs/model-selection.md §3，#397 固定契约）。 */
+export interface ModelRef {
+  provider: string;
+  id: string;
+}
+
+/** GET /v1/agents/:agentId/models（docs/model-selection.md §5.1）。 */
+export interface AgentModelCatalog {
+  selectable: boolean;
+  models: ModelRef[];
+  default: ModelRef | null;
+}
+
 export type FailureKind = 'unanswered' | 'unknown_submission' | 'actor_failed';
 
 export interface Failure {
@@ -63,6 +76,8 @@ export interface VelaRequest {
   prompt?: string;
   status: RequestStatus;
   actorSubmissionId?: number;
+  /** 实际发给 runtime 的有效模型；null/缺省表示 runtime 默认模型（#397）。 */
+  model?: ModelRef | null;
   answer?: Answer;
   failure?: Failure;
   result?: unknown;
@@ -91,6 +106,7 @@ export interface SubmitRequestInput {
   prompt: string;
   aggregateId?: string;
   requestId?: string;
+  model?: ModelRef;
 }
 
 export interface SubmitRequestResponse {
