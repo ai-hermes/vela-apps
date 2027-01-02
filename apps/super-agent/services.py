@@ -136,10 +136,13 @@ class Vela:
         ) or agent.get("enabled") is not True:
             raise Rejected("Vela Agent must be enabled and explicitly dedicated to each aggregate")
 
-    def submit(self, ticket, prompt):
+    def submit(self, ticket, prompt, *, request_id=None, aggregate_id=None):
         response = self.api("POST", f"/v1/agents/{self.agent}/requests",
-                            {"requestId": ticket, "aggregateId": ticket, "prompt": prompt})
+                            {"requestId": request_id or ticket, "aggregateId": aggregate_id or ticket, "prompt": prompt})
         return response["request"]
+
+    def input(self, assignment, key, text):
+        return self.api("POST", f"/v1/requests/{assignment}/input", {"idempotencyKey": key, "kind": "message", "payload": {"text": text, "mode": "followUp"}})
 
     def request(self, assignment):
         return self.api("GET", f"/v1/requests/{assignment}")["request"]
@@ -213,15 +216,22 @@ class GitHub:
             raise Rejected("GitHub blob size mismatch", 502)
         return raw
 
-    def prepare_commit(self, plan, text, ticket, previous_branch):
-        tree = sha(self.api("POST", self.path + "/git/trees", {
+    def write_tree(self, plan, text):
+        return sha(self.api("POST", self.path + "/git/trees", {
             "base_tree": plan["tree"],
             "tree": [{"path": plan["path"], "mode": "100644", "type": "blob", "content": text}],
         })["sha"])
+
+    def prepare_commit(self, plan, text, ticket, previous_branch):
+        tree = self.write_tree(plan, text)
         parents = [plan["base"]]
         if previous_branch is not None:
             parents.append(previous_branch)
         return self.checked_commit(tree, parents, f"Repair documentation link ({ticket})")
+
+    def commit_on_head(self, plan, text, ticket, parent):
+        return self.checked_commit(self.write_tree(plan, text), [parent],
+                                   f"Apply follow-up documentation link repair ({ticket})")
 
     def checked_commit(self, tree, parents, message):
         # Omit author and committer so GitHub attributes the object to the current token.
@@ -248,6 +258,16 @@ class GitHub:
             raise Rejected("ticket branch or pull request changed before the ref update")
         self.api("PATCH", self.path + "/git/refs/heads/" + quote(branch), {"sha": commit, "force": False})
 
+    def advance_pr_branch(self, previous, commit, number):
+        branch = self.mandate["branch"]
+        if self.ref(branch, missing=True) != previous:
+            raise Rejected("ticket branch changed before the follow-up update")
+        pr = self.pr(number)
+        if (object_at(pr, "head").get("ref") != branch
+                or object_at(pr, "base").get("ref") != self.mandate["base"]):
+            raise Rejected("pull request identity differs from the ticket")
+        self.api("PATCH", self.path + "/git/refs/heads/" + quote(branch), {"sha": commit, "force": False})
+
     def find_pr(self):
         owner = self.mandate["repository"].split("/", 1)[0]
         query = urlencode({"state": "all", "head": f"{owner}:{self.mandate['branch']}", "per_page": 2})
@@ -269,18 +289,20 @@ class GitHub:
     def update_title(self, number, title):
         return self.api("PATCH", self.path + f"/pulls/{number}", {"title": title})
 
-    def verify_pr(self, pr, expected_sha, marker):
+    def verify_pr(self, pr, expected_sha, marker, *, identity_only=False):
         if not isinstance(pr, dict):
             raise Rejected("invalid pull request response", 502)
         head, base = object_at(pr, "head"), object_at(pr, "base")
         body = pr.get("body")
         if (object_at(pr, "user").get("id") != self.mandate["publisher_id"]
-                or head.get("ref") != self.mandate["branch"] or head.get("sha") != expected_sha
+                or head.get("ref") != self.mandate["branch"]
                 or base.get("ref") != self.mandate["base"]
                 or any(object_at(ref, "repo").get("id") != self.mandate["repository_id"] for ref in (head, base))
                 or not isinstance(body, str) or marker not in body.splitlines()
                 or type(pr.get("number")) is not int or pr["number"] < 1
                 or pr.get("state") not in ("open", "closed")):
+            raise Rejected("pull request identity differs from the ticket")
+        if not identity_only and head.get("sha") != expected_sha:
             raise Rejected("pull request identity differs from the ticket")
 
     def reply_path(self):

@@ -3,8 +3,8 @@
 import logging
 import time
 
-from publisher import policy_check, publish, send_reply
-from s0 import AssignmentPending, Rejected, database, dispatch, load_ticket
+from publisher import policy_check, publish, publish_followup, send_reply
+from s0 import AssignmentPending, Rejected, database, dispatch, load_ticket, route_followup
 from services import GitHub, GitHubCredentialError, GitHubRateLimit, UpstreamError, Vela
 
 
@@ -34,6 +34,18 @@ FROM work LEFT JOIN worker_progress AS progress
 WHERE work.stage IS NOT NULL
     AND (progress.ticket_id IS NULL OR progress.next_run <= :now)
 ORDER BY COALESCE(progress.next_run, 0), work.id
+LIMIT 1
+"""
+
+
+NEXT_FOLLOWUP = """
+SELECT followup.* FROM followup JOIN ticket ON ticket.id = followup.ticket_id
+WHERE followup.status IN ('accepted', 'dispatched')
+    AND ticket.pr_number IS NOT NULL AND ticket.pr_state = 'open'
+    AND NOT EXISTS (SELECT 1 FROM followup AS earlier WHERE earlier.ticket_id = followup.ticket_id
+        AND earlier.rowid < followup.rowid AND earlier.status NOT IN ('published', 'failed', 'denied_thread'))
+    AND (followup.next_run IS NULL OR followup.next_run <= :now)
+ORDER BY followup.rowid
 LIMIT 1
 """
 
@@ -94,9 +106,14 @@ class Worker:
                 with database(self.db_path) as db:
                     row = db.execute(NEXT_TICKET, {"full": self.policy.automation == "full",
                                                    "now": self.clock()}).fetchone()
-                    if row is None:
-                        return False
-                    self.advance(db, row)
+                    if row is not None:
+                        self.advance(db, row)
+                    else:
+                        followup = (db.execute(NEXT_FOLLOWUP, {"now": self.clock()}).fetchone()
+                                    if self.policy.automation == "full" else None)
+                        if followup is None:
+                            return False
+                        self.advance_followup(db, followup)
         except Stopped:
             return False
         except GitHubRateLimit as error:
@@ -138,6 +155,43 @@ class Worker:
             self.rate_limit_delay = RATE_LIMIT_SECONDS
         with db:
             db.execute("DELETE FROM worker_progress WHERE ticket_id=?", (ticket_id,))
+
+    def advance_followup(self, db, row):
+        followup_id, failures = row["id"], row["failures"]
+        try:
+            self.check_stop()
+            if row["vela_request_id"] is None:
+                route_followup(db, self.policy, self.vela, self.github, followup_id)
+            else:
+                publish_followup(db, self.policy, self.vela, self.github, followup_id)
+        except (Stopped, GitHubCredentialError, GitHubRateLimit):
+            raise
+        except AssignmentPending:
+            self.record_followup(db, followup_id, 0, self.clock() + VELA_POLL_SECONDS)
+            return
+        except Rejected as error:
+            self.retry_followup(db, followup_id, failures, str(error))
+            return
+        except (KeyError, TypeError, AttributeError, ValueError):
+            self.retry_followup(db, followup_id, failures, "invalid upstream response or stored follow-up")
+            return
+        self.rate_limit_delay = RATE_LIMIT_SECONDS
+        with db:
+            db.execute("UPDATE followup SET failures=0, next_run=NULL, error=NULL WHERE id=?", (followup_id,))
+
+    def retry_followup(self, db, followup_id, failures, error):
+        failures += 1
+        if failures >= MAX_FAILURES:
+            self.record_followup(db, followup_id, failures, None, error, "failed")
+            return
+        self.record_followup(db, followup_id, failures, self.clock() + POLL_SECONDS * 2 ** (failures - 1), error)
+
+    def record_followup(self, db, followup_id, failures, next_run, error=None, status=None):
+        with db:
+            db.execute("UPDATE followup SET failures=?, next_run=?, error=?, status=COALESCE(?, status) WHERE id=?",
+                       (failures, next_run, error, status, followup_id))
+        if error:
+            LOG.warning("Follow-up %s %s: %s", followup_id, "failed" if status == "failed" else "stopped" if next_run is None else "will retry", error)
 
     def retry(self, db, ticket_id, stage, failures, error):
         failures += 1

@@ -167,6 +167,7 @@ class ConsoleTests(unittest.TestCase):
             for comment_id in range(100, 100 + console.TICKET_PAGE_SIZE):
                 body = payload()
                 body["comment"]["id"] = comment_id
+                body["issue"] = {**body["issue"], "id": 1000 + comment_id, "number": 1000 + comment_id}
                 signature, raw = envelope(body)
                 receipt = ingest(db, POLICY, SECRET, "issue_comment", str(uuid4()), signature, raw)
                 tickets.append(receipt["ticket"])

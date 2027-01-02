@@ -124,6 +124,6 @@ Set `S0_VELA_TOKEN` for dispatch and answer checking. Publish requires both `S0_
 
 Local tests cover the Vela tenant response shape, fail-closed answer handling, and the worker pipeline with synthetic services. Live GitHub App publishing and issue replies, Vela Actor output, credentials and network isolation still need a demo integration check. For Vela format verification alone, dispatch an authorized demo Ticket and run `check-answer` after completion with only the Vela credential.
 
-- **S1** adds subscriptions and follow-up routing on the same Ticket and aggregate, reauthorization of continuations, and the applicable Vela input-policy integration.
+- **S1** routes follow-up comments on a subscribed issue or PR to the same Ticket and aggregate. `worker` revalidates the Mandate, injects into a running Vela request or submits a new request on the same aggregate, and applies only the authorized follow-up diff to the existing branch and PR. Comments outside the Mandate are recorded as `needs_triage` instead of creating a Ticket. Runtime tool-policy hooks remain proposal-only in the Vela contract, so the write boundary is enforced by the publisher's controlled GitHub interface: repository and installation identity, Ticket branch ownership, operation category, authorized path grammar, publisher identity, and exact single-link diff inspection.
 - **S2** adds triage and observe/auto modes plus clarification routed back to the source thread.
 - **S3** adds Feishu intake and feedback.

@@ -32,14 +32,16 @@ class ReplyGitHub(FakeGitHub):
 
     def __call__(self, method, path, body=None, *, missing=False):
         self.hook(method, path)
-        if urlsplit(path).path != f"/repos/{POLICY.repository}/issues/7/comments":
+        comments_path = urlsplit(path).path
+        prefix = f"/repos/{POLICY.repository}/issues/"
+        if not (comments_path.startswith(prefix) and comments_path.endswith("/comments")):
             return super().__call__(method, path, body, missing=missing)
         if method == "GET":
             query = parse_qs(urlsplit(path).query)
             size, page = int(query["per_page"][0]), int(query["page"][0])
             return self.comments[(page - 1) * size:page * size]
         assert method == "POST" and set(body) == {"body"}
-        self.writes.append((method, "/issues/7/comments", body))
+        self.writes.append((method, comments_path.removeprefix(f"/repos/{POLICY.repository}"), body))
         comment = {**body, "id": len(self.comments) + 100, "user": {"id": POLICY.publisher_id}}
         self.comments.append(comment)
         if self.reply_error:
@@ -139,7 +141,7 @@ class WorkerTest(unittest.TestCase):
         worker.step()
 
         def stop_reply(method, path):
-            if method == "POST" and path.endswith("/issues/7/comments"):
+            if method == "POST" and "/issues/" in path and path.endswith("/comments"):
                 rejected(method, path)
 
         self.git.hook = stop_reply
@@ -160,6 +162,7 @@ class WorkerTest(unittest.TestCase):
                 if status == 429:
                     queued = payload()
                     queued["comment"]["id"] += 1
+                    queued["issue"] = {**queued["issue"], "id": 46, "number": 8}
                     signature, payload_raw = envelope(queued)
                     with database(self.db_path) as db:
                         ingest(db, self.policy, SECRET, "issue_comment", str(uuid4()), signature, payload_raw)
