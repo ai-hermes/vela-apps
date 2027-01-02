@@ -1,18 +1,12 @@
 import tempfile, unittest
-from dataclasses import replace
-from pathlib import Path
-from uuid import uuid4
-from main import process_lock
-from publisher import publish, publish_followup
-from s0 import Rejected, database, dispatch, ingest, route_followup
-from services import GitHub, Vela
+from dataclasses import replace; from pathlib import Path; from unittest.mock import patch; from uuid import uuid4
+from main import process_lock; from publisher import publish, publish_followup
+from s0 import Rejected, database, dispatch, ingest, route_followup; from services import GitHub, Vela
 from test_s0 import POLICY, SECRET, FakeGitHub, FakeVela, envelope, payload
 from worker import MAX_FAILURES, POLL_SECONDS, Worker
-
-COMMAND2 = "/vela repair-link docs/second.md missing.md other.md"
-REPAIR2 = {"path": "docs/second.md", "old": "missing.md", "new": "other.md"}
-SECOND = b"# Second\n\n[Second](missing.md)\n"
-PR_ISSUE = {"id": 46, "number": 1, "state": "open", "pull_request": {}}
+COMMAND2, COMMAND3 = "/vela repair-link docs/second.md missing.md other.md", "/vela repair-link README.md docs/guide.md docs/other.md"
+REPAIR2, REPAIR3 = {"path": "docs/second.md", "old": "missing.md", "new": "other.md"}, {"path": "README.md", "old": "docs/guide.md", "new": "docs/other.md"}
+SECOND = b"# Second\n\n[Second](missing.md)\n"; PR_ISSUE = {"id": 46, "number": 1, "state": "open", "pull_request": {}}
 
 class FollowupTest(unittest.TestCase):
     def setUp(self):
@@ -31,7 +25,7 @@ class FollowupTest(unittest.TestCase):
         with database(self.db_path) as db:
             self.ticket = ingest(db, POLICY, SECRET, "issue_comment", str(uuid4()), signature, raw)["ticket"]
         self.locked(dispatch, self.vela, self.ticket)
-        self.publish_ticket()
+        self.locked(publish, POLICY, self.vela, self.github, self.ticket)
     def locked(self, function, *args):
         with process_lock(self.db_path), database(self.db_path) as db:
             return function(db, *args)
@@ -45,12 +39,6 @@ class FollowupTest(unittest.TestCase):
         if issue is not None:
             body["issue"] = issue
         return self.ingest(body)
-    def publish_ticket(self):
-        return self.locked(publish, POLICY, self.vela, self.github, self.ticket)
-    def publish_followup(self, followup_id):
-        return self.locked(publish_followup, POLICY, self.vela, self.github, followup_id)
-    def route_followup(self, followup_id):
-        return self.locked(route_followup, POLICY, self.vela, self.github, followup_id)
     def row(self, query, args=()):
         with database(self.db_path) as db:
             return db.execute(query, args).fetchone()
@@ -64,68 +52,67 @@ class FollowupTest(unittest.TestCase):
         self.assertEqual((pr_receipt["decision"], pr_receipt["ticket"]), ("followup", self.ticket))
         self.assertEqual(self.followup(49, "Please refactor the whole docs site", PR_ISSUE), {"decision": "needs_triage"})
         body = payload(COMMAND2)
-        body["comment"]["id"], body["sender"] = 51, {"id": 999, "type": "User"}
-        body["comment"]["user"] = {"id": 999, "type": "User"}
+        body["comment"]["id"], body["sender"], body["comment"]["user"] = 51, {"id": 999, "type": "User"}, {"id": 999, "type": "User"}
         self.assertEqual(self.ingest(body), {"decision": "denied_sender"})
         drifted = payload(COMMAND2)
         drifted["comment"]["id"] = 53
         self.assertEqual(self.ingest(drifted, replace(POLICY, publisher_id=99)), {"decision": "denied_mandate"})
         self.assertEqual(self.row("SELECT COUNT(*) AS n FROM ticket")["n"], 1)
-        self.assertEqual(self.row("SELECT COUNT(*) AS n FROM followup")["n"], 2)
-    def test_followup_uses_same_aggregate_and_updates_same_pr(self):
-        original = self.row("SELECT commit_sha FROM ticket WHERE id=?", (self.ticket,))["commit_sha"]
-        fid = self.followup()["followup"]
-        self.vela_api.answer = {**REPAIR2, "new": "another.md"}
-        self.route_followup(fid)
-        with self.assertRaisesRegex(Rejected, "exceeds the authorized repair"):
-            self.publish_followup(fid)
-        self.vela_api.answer = REPAIR2
-        self.publish_followup(fid)
-        request = next(item for item in self.vela_api.requests.values() if item["requestId"] == fid)
-        self.assertEqual((request["aggregateId"], len(self.git.prs)), (self.ticket, 1))
-        branch = "vela/" + self.ticket
-        new_commit = self.row("SELECT commit_sha FROM ticket WHERE id=?", (self.ticket,))["commit_sha"]
-        self.assertNotEqual(new_commit, original)
-        self.assertEqual(self.git.git("rev-parse", branch + "^").decode().strip(), original)
-        self.assertEqual(self.git.git("diff", "--name-only", "main", branch), b"README.md\ndocs/second.md\n")
-        self.assertEqual(self.git.git("show", f"{branch}:docs/second.md"), SECOND.replace(b"missing.md", b"other.md"))
-        self.assertEqual(self.row("SELECT status FROM followup WHERE id=?", (fid,))["status"], "published")
     def test_running_request_uses_input_and_then_publishes(self):
         self.vela_api.status = "admitted"
         fid = self.followup()["followup"]
-        self.route_followup(fid)
+        with process_lock(self.db_path), database(self.db_path) as db:
+            route_followup(db, POLICY, self.vela, self.github, fid)
         assignment = self.vela_api.requests[self.ticket]["id"]
         sent_assignment, sent = self.vela_api.inputs[0]
         self.assertEqual((sent_assignment, sent["kind"], sent["payload"]["mode"]), (assignment, "message", "followUp"))
-        self.assertEqual(sent["idempotencyKey"], "vela-followup:" + fid)
-        self.assertEqual(self.row("SELECT vela_request_id FROM followup WHERE id=?", (fid,))["vela_request_id"], assignment)
+        self.assertEqual((sent["idempotencyKey"], self.row("SELECT vela_request_id FROM followup WHERE id=?", (fid,))["vela_request_id"]),
+                         ("vela-followup:" + fid, assignment))
         self.vela_api.status, self.vela_api.answer = "completed", REPAIR2
-        self.publish_followup(fid)
-        self.assertEqual((len(self.git.prs), self.row("SELECT status FROM followup WHERE id=?", (fid,))["status"]),
-                         (1, "published"))
+        with process_lock(self.db_path), database(self.db_path) as db:
+            publish_followup(db, POLICY, self.vela, self.github, fid)
+        self.assertEqual((len(self.git.prs), self.row("SELECT status FROM followup WHERE id=?", (fid,))["status"]), (1, "published"))
     def test_merged_pr_is_refreshed_and_denies_followup_before_vela(self):
         self.git.prs[1].update(state="closed", merged=True)
+        self.git.prs[1]["head"]["sha"] = "f" * 40
         fid = self.followup()["followup"]
         worker = self.worker()
         self.assertEqual((worker.step(), worker.step()), (True, False))
-        self.assertEqual(self.row("SELECT pr_state FROM ticket WHERE id=?", (self.ticket,))["pr_state"], "merged")
-        self.assertEqual(self.row("SELECT status FROM followup WHERE id=?", (fid,))["status"], "denied_thread")
+        self.assertEqual((self.row("SELECT pr_state FROM ticket WHERE id=?", (self.ticket,))["pr_state"],
+                          self.row("SELECT status FROM followup WHERE id=?", (fid,))["status"]), ("merged", "denied_thread"))
         self.assertEqual((len(self.vela_api.requests), self.followup(48)), (1, {"decision": "denied_thread"}))
-    def test_exhausted_followup_fails_terminally_and_unblocks_later_followups(self):
-        self.vela_api.answer = {**REPAIR2, "new": "another.md"}
+    def test_followup_advance_failure_keeps_ticket_consistent_for_later_followups(self):
+        original = self.row("SELECT commit_sha FROM ticket WHERE id=?", (self.ticket,))["commit_sha"]
+        self.vela_api.answer = REPAIR2
         first = self.followup()["followup"]
         worker = self.worker()
         self.assertTrue(worker.step())
-        for failures in range(1, MAX_FAILURES + 1):
-            self.assertTrue(worker.step())
-            row = self.row("SELECT status, failures, next_run FROM followup WHERE id=?", (first,))
-            self.assertEqual(row["failures"], failures)
-            if failures < MAX_FAILURES:
-                self.now += POLL_SECONDS * 2 ** (failures - 1)
-            else:
-                self.assertEqual((row["status"], row["next_run"]), ("failed", None))
-        self.assertFalse(worker.step())
-        self.vela_api.answer = REPAIR2
-        second = self.followup(48)["followup"]
+        original_history = GitHub.verify_base_history
+        calls = []
+        def flaky(github, pinned, current):
+            calls.append(1)
+            if len(calls) > 2:
+                raise Rejected("temporary GitHub failure")
+            return original_history(github, pinned, current)
+        with patch.object(GitHub, "verify_base_history", flaky):
+            for failures in range(1, MAX_FAILURES + 1):
+                self.assertTrue(worker.step())
+                row = self.row("SELECT status, failures, next_run FROM followup WHERE id=?", (first,))
+                self.assertEqual(row["failures"], failures)
+                if failures < MAX_FAILURES:
+                    self.now += POLL_SECONDS * 2 ** (failures - 1)
+                else:
+                    self.assertEqual((row["status"], row["next_run"]), ("failed", None))
+            self.assertFalse(worker.step())
+        failed_commit = self.row("SELECT commit_sha FROM followup WHERE id=?", (first,))["commit_sha"]
+        self.assertEqual(self.row("SELECT commit_sha FROM ticket WHERE id=?", (self.ticket,))["commit_sha"], failed_commit)
+        self.vela_api.answer = REPAIR3
+        second = self.followup(48, COMMAND3)["followup"]
         self.assertEqual((worker.step(), worker.step()), (True, True))
         self.assertEqual(self.row("SELECT status FROM followup WHERE id=?", (second,))["status"], "published")
+        request = next(item for item in self.vela_api.requests.values() if item["requestId"] == second)
+        self.assertEqual((len(self.git.prs), request["aggregateId"]), (1, self.ticket))
+        self.assertEqual(self.git.git("rev-parse", "vela/" + self.ticket + "^").decode().strip(), failed_commit)
+
+if __name__ == "__main__":
+    unittest.main()

@@ -195,21 +195,22 @@ def publish_followup(db, policy, vela, github_factory, followup_id):
         followup = db.execute("SELECT * FROM followup WHERE id=?", (followup_id,)).fetchone()
     plan, commit, previous = json_load(followup["plan"]), followup["commit_sha"], ticket["commit_sha"]
     branch = github.ref(mandate["branch"], missing=True)
-    if branch == previous:
+    if branch == previous and previous != commit:
         pr = github.pr(number)
         verify_ticket_pr(github, ticket, pr, marker)
         if pr.get("state") != "open": raise Rejected("ticket pull request is not open")
         github.advance_pr_branch(previous, commit, number)
     elif branch != commit:
         raise Rejected("ticket branch has an unexpected commit")
+    if previous != commit:
+        with db: db.execute("UPDATE ticket SET plan=?, commit_sha=?, previous_branch_sha=NULL WHERE id=?",
+                            (json.dumps(plan), commit, ticket["id"]))
     pr = github.pr(number)
     github.verify_pr(pr, commit, marker)
     if pr.get("state") != "open" or pr["number"] != number:
         raise Rejected("pull request identity differs from the ticket")
     github.verify_base_history(plan["base"], github.ref(mandate["base"]))
     with db:
-        db.execute("UPDATE ticket SET plan=?, commit_sha=?, previous_branch_sha=NULL WHERE id=?",
-                   (json.dumps(plan), commit, ticket["id"]))
         db.execute("UPDATE followup SET status='published', failures=0, next_run=NULL, error=NULL WHERE id=?",
                    (followup_id,))
     return {"followup": followup_id, "ticket": ticket["id"], "pr_number": number, "commit": commit,

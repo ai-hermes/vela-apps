@@ -289,18 +289,20 @@ class GitHub:
     def update_title(self, number, title):
         return self.api("PATCH", self.path + f"/pulls/{number}", {"title": title})
 
-    def verify_pr(self, pr, expected_sha, marker):
+    def verify_pr(self, pr, expected_sha, marker, *, identity_only=False):
         if not isinstance(pr, dict):
             raise Rejected("invalid pull request response", 502)
         head, base = object_at(pr, "head"), object_at(pr, "base")
         body = pr.get("body")
         if (object_at(pr, "user").get("id") != self.mandate["publisher_id"]
-                or head.get("ref") != self.mandate["branch"] or head.get("sha") != expected_sha
+                or head.get("ref") != self.mandate["branch"]
                 or base.get("ref") != self.mandate["base"]
                 or any(object_at(ref, "repo").get("id") != self.mandate["repository_id"] for ref in (head, base))
                 or not isinstance(body, str) or marker not in body.splitlines()
                 or type(pr.get("number")) is not int or pr["number"] < 1
                 or pr.get("state") not in ("open", "closed")):
+            raise Rejected("pull request identity differs from the ticket")
+        if not identity_only and head.get("sha") != expected_sha:
             raise Rejected("pull request identity differs from the ticket")
 
     def reply_path(self):

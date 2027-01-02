@@ -389,13 +389,20 @@ def route_followup(db, policy, vela, github_factory, followup_id):
     github = github_factory(mandate)
     github.check_repository()
     pr = github.pr(ticket["pr_number"])
-    github.verify_pr(pr, ticket["commit_sha"], f"<!-- vela-ticket:{ticket['id']} -->")
+    marker = f"<!-- vela-ticket:{ticket['id']} -->"
+    github.verify_pr(pr, ticket["commit_sha"], marker, identity_only=True)
     state = "merged" if pr.get("merged") is True else pr["state"]
     if state in ("closed", "merged"):
         with db:
             db.execute("UPDATE ticket SET pr_state=? WHERE id=?", (state, ticket["id"]))
             db.execute("UPDATE followup SET status='denied_thread', next_run=NULL, error=NULL WHERE id=?", (followup_id,))
         return
+    latest = db.execute("SELECT commit_sha FROM followup WHERE ticket_id=? AND commit_sha IS NOT NULL ORDER BY rowid DESC LIMIT 1", (ticket["id"],)).fetchone()
+    expected = ticket["commit_sha"]
+    if latest and object_at(pr, "head").get("sha") == latest["commit_sha"] and latest["commit_sha"] != expected:
+        with db: db.execute("UPDATE ticket SET commit_sha=? WHERE id=?", (latest["commit_sha"], ticket["id"]))
+        expected = latest["commit_sha"]
+    github.verify_pr(pr, expected, marker)
     request = vela.request(ticket["assignment_id"])
     assignment_id = verify_assignment(request, ticket["id"], mandate)
     if request.get("status") in ("queued", "admitted"):
