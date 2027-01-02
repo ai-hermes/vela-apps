@@ -176,4 +176,4 @@ test/                       # markdown / sse-parser / vela / cron / server（BFF
 
 ## Docs 编辑器
 
-OIDC 模式下可用 `STUDIO_DOCS_EDITOR=true` 启用 Markdown 和原生 Docs ZIP 编辑。`STUDIO_DOCS_POC=true` 仅在新开关未设置时兼容一个版本。Markdown 转换需要 `OPEN_ARTIFACTS_CHECKOUT` 指向固定版本。配置、运行步骤和上游限制见 [Open Artifacts Docs](poc/open-artifacts/README.md)。
+OIDC 模式下可用 `STUDIO_DOCS_EDITOR=true` 启用 Markdown 和原生 Docs、Slides、Sheets ZIP 编辑。`STUDIO_DOCS_POC=true` 仅在新开关未设置时兼容一个版本。Markdown 转换需要 `OPEN_ARTIFACTS_CHECKOUT` 指向固定版本。配置、运行步骤和上游限制见 [Open Artifacts Docs](poc/open-artifacts/README.md)。

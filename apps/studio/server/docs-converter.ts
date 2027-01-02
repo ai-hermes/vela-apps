@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { DOCS_EXPORT_LIMIT, validateDocsSource } from './docs-archive.ts';
+import { DOCS_EXPORT_LIMIT, validateSource } from './docs-archive.ts';
 import { HttpError } from './http.ts';
 
 const PIN = '09681343eb3d8c4e5b17ce5836486336690f7bd6';
@@ -33,7 +33,7 @@ export async function convertMarkdown(bytes: Buffer, checkout: string, timeout =
       '--permission', `--allow-fs-read=${checkout}`, `--allow-fs-read=${worker}`,
       `--allow-fs-read=${work}`, `--allow-fs-write=${work}`, '--max-old-space-size=128', worker, checkout, work,
     ], { cwd: work, env: {}, timeout, killSignal: 'SIGKILL', maxBuffer: DOCS_EXPORT_LIMIT, encoding: 'buffer' });
-    await validateDocsSource(stdout, true);
+    await validateSource(stdout, 'docs', true);
     return stdout;
   } catch (error) {
     if ((error as { killed?: boolean; signal?: string }).killed && (error as { signal?: string }).signal === 'SIGKILL') {

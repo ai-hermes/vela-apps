@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createApp } from '../../server/app.ts';
 import { openDb } from '../../server/db.ts';
-import { digest, readDocsSnapshot, validateDocsSource } from '../../server/docs-archive.ts';
+import { digest, readSnapshot, validateSource } from '../../server/docs-archive.ts';
 import { createOidc } from '../../server/oidc.ts';
 import { claimAggregate } from '../../server/ownership.ts';
 import { docsPocConfig } from '../../server/routes/docs-poc.ts';
@@ -16,7 +16,7 @@ import { fakeVela } from '../../poc/open-artifacts/fake-vela.ts';
 
 import { convertMarkdown, docsCheckout } from '../../server/docs-converter.ts';
 import { editorFetch, reconcileDocsImports } from '../../server/docs-editor-host.ts';
-import { DOCS_MEDIA_TYPE, MARKDOWN_MEDIA_TYPE } from '../../shared/docs-poc.ts';
+import { DOCS_MEDIA_TYPE, MARKDOWN_MEDIA_TYPE, SHEETS_MEDIA_TYPE, SLIDES_MEDIA_TYPE } from '../../shared/docs-poc.ts';
 
 const secret = 'b'.repeat(64);
 const savedText = 'The synthetic milestone is now on Monday.';
@@ -29,6 +29,33 @@ async function archive(directory: string, name: string, text: string, threads?: 
   await mkdir(join(root, 'doc/tabs'), { recursive: true });
   await writeFile(join(root, 'doc/doc.json'), JSON.stringify({ format: 'open-artifacts-docs', version: 1, tabs: { 'tab-1': {} } }));
   await writeFile(join(root, 'doc/tabs/tab-1.json'), JSON.stringify({ text }));
+  if (threads) await writeFile(join(root, 'comments.json'), JSON.stringify({ threads }));
+  execFileSync('zip', ['-qr', `${name}.zip`, name], { cwd: directory });
+  return readFile(join(directory, `${name}.zip`));
+}
+
+const slideComment = { id: 'thread-1', status: 'open', label: 'Slide 1 › Text "Q3 revenue"',
+  anchor: JSON.stringify({ slide: 's1', el: 'title', x: 10, y: 20 }),
+  messages: [{ id: 'message-1', author: { kind: 'user' }, text: 'Retitle this slide.' }] };
+const sheetComment = { id: 'thread-1', status: 'open', label: 'cells:sheet1/r1/c1',
+  anchor: 'cells:sheet1/r1/c1:r2/c2',
+  messages: [{ id: 'message-1', author: { kind: 'user' }, text: 'Check this total.' }] };
+
+async function deck(directory: string, name: string, threads?: unknown[]) {
+  const root = join(directory, name);
+  await mkdir(join(root, 'project/slides'), { recursive: true });
+  await writeFile(join(root, 'project/deck.json'), JSON.stringify({ v: 4, title: 'Synthetic deck', order: ['s1'] }));
+  await writeFile(join(root, 'project/slides/s1.html'), '<section>Synthetic slide</section>');
+  if (threads) await writeFile(join(root, 'comments.json'), JSON.stringify({ threads }));
+  execFileSync('zip', ['-qr', `${name}.zip`, name], { cwd: directory });
+  return readFile(join(directory, `${name}.zip`));
+}
+
+async function workbook(directory: string, name: string, threads?: unknown[]) {
+  const root = join(directory, name);
+  await mkdir(join(root, 'sheet'), { recursive: true });
+  await writeFile(join(root, 'sheet/sheet.json'), JSON.stringify({ id: '1b4e28ba-2fa1-11d2-883f-0016d3cca427', title: 'Synthetic sheet' }));
+  await writeFile(join(root, 'sheet/edits.jsonl'), `${JSON.stringify({ revision: 1, ops: [] })}\n`);
   if (threads) await writeFile(join(root, 'comments.json'), JSON.stringify({ threads }));
   execFileSync('zip', ['-qr', `${name}.zip`, name], { cwd: directory });
   return readFile(join(directory, `${name}.zip`));
@@ -117,9 +144,9 @@ test('Pinned Markdown converter preserves embedded PNGs in the validated Docs ar
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRfcAAAAASUVORK5CYII=';
   const markdown = Buffer.from(`# Release notes\n\n![Pixel](data:image/png;base64,${png})`);
   const zip = await convertMarkdown(markdown, checkout!);
-  await assert.rejects(validateDocsSource(zip), /Invalid Docs ZIP/);
-  await validateDocsSource(zip, true);
-  const blob = /"blob":"blob\/([a-f0-9]{32})"/.exec(JSON.stringify((await readDocsSnapshot(zip)).document))?.[1];
+  await assert.rejects(validateSource(zip, 'docs'), /Invalid Docs ZIP/);
+  await validateSource(zip, 'docs', true);
+  const blob = /"blob":"blob\/([a-f0-9]{32})"/.exec(JSON.stringify((await readSnapshot(zip, 'docs')).document))?.[1];
   assert.ok(blob);
   const directory = await mkdtemp(join(tmpdir(), 'docs-converter-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -131,9 +158,60 @@ test('Pinned Markdown converter preserves embedded PNGs in the validated Docs ar
 test('Docs source accepts the restricted file layout and rejects extra files and bad ZIPs', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'docs-poc-zip-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  await validateDocsSource(await archive(directory, 'source', 'Synthetic source'));
-  await assert.rejects(validateDocsSource(await archive(directory, 'with-comments', 'Synthetic source', [comment])), /Invalid Docs ZIP/);
-  await assert.rejects(validateDocsSource(Buffer.from('not a zip')), /Invalid Docs ZIP/);
+  await validateSource(await archive(directory, 'source', 'Synthetic source'), 'docs');
+  await assert.rejects(validateSource(await archive(directory, 'with-comments', 'Synthetic source', [comment]), 'docs'), /Invalid Docs ZIP/);
+  await assert.rejects(validateSource(Buffer.from('not a zip'), 'docs'), /Invalid Docs ZIP/);
+});
+
+test('Slides and Sheets sources accept their native layouts and refuse another type', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'studio-native-zip-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await validateSource(await deck(directory, 'deck'), 'slides');
+  await validateSource(await workbook(directory, 'book'), 'sheets');
+  await assert.rejects(validateSource(await deck(directory, 'deck-with-comments', [slideComment]), 'slides'), /Invalid Slides ZIP/);
+  await assert.rejects(validateSource(await archive(directory, 'doc-as-deck', 'Synthetic source'), 'slides'), /Invalid Slides ZIP/);
+  await assert.rejects(validateSource(await deck(directory, 'deck-as-book'), 'sheets'), /Invalid Sheets ZIP/);
+  await assert.rejects(validateSource(Buffer.from('not a zip'), 'sheets'), /Invalid Sheets ZIP/);
+});
+
+test('Slides and Sheets snapshots keep only comments anchored on saved content', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'studio-native-anchors-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const slides = await readSnapshot(await deck(directory, 'deck-saved', [
+    slideComment,
+    { ...slideComment, id: 'gone', anchor: JSON.stringify({ slide: 'deleted' }) },
+    { ...slideComment, id: 'unreadable', anchor: '{' },
+    { ...slideComment, id: 'resolved', status: 'resolved' },
+  ]), 'slides');
+  assert.deepEqual(slides.comments.map(({ threadId }) => threadId), ['thread-1']);
+  assert.match(JSON.stringify(slides.document), /Synthetic slide/);
+  const sheets = await readSnapshot(await workbook(directory, 'book-saved', [
+    sheetComment,
+    { ...sheetComment, id: 'not-cells', anchor: JSON.stringify({ cells: 'sheet1/r1/c1' }) },
+    { ...sheetComment, id: 'oversized', anchor: `cells:${'a'.repeat(300)}/r1/c1` },
+  ]), 'sheets');
+  assert.deepEqual(sheets.comments.map(({ threadId }) => threadId), ['thread-1']);
+  assert.deepEqual(sheets.comments[0]!.anchor, { cells: 'cells:sheet1/r1/c1:r2/c2' });
+  assert.match(JSON.stringify(sheets.document), /Synthetic sheet/);
+});
+
+test('Editor plugin imports and edits the three editable types only', async () => {
+  const { default: plugin } = await import(new URL('../../poc/open-artifacts/host-plugin.mjs', import.meta.url).href);
+  const service = { kind: 'user', groups: ['plugin:vela-studio:service'] };
+  for (const type of ['docs', 'slides', 'sheets']) {
+    assert.equal(plugin.guard({ action: 'artifact.create', principal: service, detail: { type } }), undefined);
+  }
+  assert.equal(plugin.guard({ action: 'artifact.import', principal: service }), undefined);
+  assert.equal(plugin.guard({ action: 'artifact.create', principal: service, detail: { type: 'design' } }).deny,
+    'This action is disabled on the Studio editor site.');
+  assert.equal(plugin.guard({ action: 'artifact.create', principal: { kind: 'user', groups: [] }, detail: { type: 'slides' } }).deny,
+    'This action is disabled on the Studio editor site.');
+  const ctx = { config: { studioOrigin: 'https://studio.example.test', secret }, fetch: async () => new Response('{}') };
+  const principal = { kind: 'user', groups: [`plugin:vela-studio:art_synthetic1234:${'a'.repeat(64)}`] };
+  for (const type of ['docs', 'slides', 'sheets']) {
+    assert.equal(await plugin.authz.role({ principal, artifact: { id: 'art_synthetic1234', type }, role: 'viewer' }, ctx), 'editor');
+  }
+  assert.equal(await plugin.authz.role({ principal, artifact: { id: 'art_synthetic1234', type: 'design' }, role: 'viewer' }, ctx), null);
 });
 
 test('Docs snapshot skips malformed and non-selection anchors individually', async (t) => {
@@ -142,9 +220,9 @@ test('Docs snapshot skips malformed and non-selection anchors individually', asy
   const invalid = ['{', 'null', 'false', '[]', '{"kind":"doc"}', '{"tab":"missing","range":["a","b"]}',
     '{"tab":"tab-1","range":[null,"b"]}', '{"tab":"tab-1","range":["a"]}'];
   const last = { ...comment, id: 'last' };
-  const baseline = await readDocsSnapshot(await archive(directory, 'baseline', savedText, [comment, last]));
-  const mixed = await readDocsSnapshot(await archive(directory, 'mixed', savedText,
-    [comment, ...invalid.map((anchor, index) => ({ ...comment, id: String(index), anchor })), last]));
+  const baseline = await readSnapshot(await archive(directory, 'baseline', savedText, [comment, last]), 'docs');
+  const mixed = await readSnapshot(await archive(directory, 'mixed', savedText,
+    [comment, ...invalid.map((anchor, index) => ({ ...comment, id: String(index), anchor })), last]), 'docs');
   assert.deepEqual(mixed, baseline);
   assert.deepEqual(mixed.comments.map(({ threadId }) => threadId), [comment.id, last.id]);
 });
@@ -251,7 +329,7 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
       const bytes = Buffer.concat(buffers);
       imports++;
       if (imports === 1) {
-        const snapshot = await readDocsSnapshot(bytes);
+        const snapshot = await readSnapshot(bytes, 'docs');
         assert.match(JSON.stringify(snapshot.document), checkout ? /Release notes/ : /Synthetic source/);
         signalImportStarted();
         await firstImportMayFinish;
@@ -466,4 +544,69 @@ test('Docs ownership, concurrent import, revocable grants, and version-bound fee
   await db.query('DELETE FROM oidc_sessions WHERE subject=$1', ['alice']);
   assert.equal((await service('role', oldIdentity.grants[0].binding, editorId)).status, 404);
   assert.equal((await call(`${path}/send`, 'POST', 'alice', feedback)).status, 401);
+});
+
+test('Slides launch imports a native deck and sends its saved comment', { skip: !databaseUrl, timeout: 40_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'studio-slides-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const original = await deck(directory, 'source');
+  const saved = await deck(directory, 'saved', [slideComment]);
+  const bookBytes = await workbook(directory, 'book');
+  const db = await openDb({ connectionString: databaseUrl!, schema: `studio_slides_${process.pid}`, max: 1 });
+  t.after(async () => { await db.query(`DROP SCHEMA ${db.schema} CASCADE`); await db.close(); });
+  const vela = fakeVela(original, SLIDES_MEDIA_TYPE);
+  const velaBase = await listen(vela.server);
+  t.after(() => close(vela.server));
+  const published = vela.submit('alice-chat', 'alice-deck', 'Publish a synthetic deck');
+  const artifactId = (published.producedArtifacts![0]!.artifact as { id: string }).id;
+  const book = vela.submit('alice-chat', 'alice-book', 'Publish a synthetic workbook', { bytes: bookBytes, mediaType: SHEETS_MEDIA_TYPE });
+  const bookId = (book.producedArtifacts![0]!.artifact as { id: string }).id;
+  await claimAggregate(db, 'alice', { aggregateId: 'alice-chat' });
+  await db.query(`INSERT INTO oidc_sessions(token_hash,subject,issuer,display_name,tenant_id,csrf_token,expires_at)
+    VALUES ($1,'alice','https://idp.test','alice','synthetic-tenant','csrf-alice',now()+interval '20 minutes')`, [digest('alice')]);
+  const editorId = 'art_synthetic1234';
+  const imported: Buffer[] = [];
+  const editor = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/') return res.writeHead(200).end();
+    if (req.url === '/api/open-artifacts.artifacts.import') {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      imported.push(Buffer.concat(chunks));
+      return res.end(JSON.stringify({ id: editorId, type: 'slides' }));
+    }
+    assert.equal(req.url, `/api/open-artifacts.artifact.archive?id=${editorId}`);
+    res.end(saved);
+  });
+  const editorOrigin = await listen(editor, 'localhost');
+  t.after(() => close(editor));
+  let app: ReturnType<typeof createApp>;
+  const server = createServer((req, res) => void app(req, res));
+  const studioOrigin = await listen(server);
+  t.after(() => close(server));
+  app = createApp({ db, velaBase, velaKey: vela.key, docsPoc: { studioOrigin, editorOrigin, secret },
+    oidc: createOidc(db, { issuer: 'http://127.0.0.1:5556', publicUrl: studioOrigin, clientId: 'studio', clientSecret: 'synthetic',
+      tenantId: 'synthetic-tenant', allowedEmails: [], allowedGroups: [], allowHttpLoopback: true }) });
+  const path = `/api/studio/docs-poc/${published.id}/${artifactId}`;
+  const call = (endpoint: string, method: string, body?: unknown) => fetch(`${studioOrigin}${endpoint}`, {
+    method, headers: { cookie: 'studio_session=alice', 'x-csrf-token': 'csrf-alice', origin: studioOrigin },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const listing = await call('/api/studio/artifacts/center?editable=true', 'GET');
+  const listed = (await listing.json()).items as Array<{ id: string; edit: string }>;
+  assert.deepEqual(listed.map(({ id, edit }) => `${id}:${edit}`).sort(), [`${artifactId}:ready`, `${bookId}:ready`].sort());
+  assert.equal((await call(`${path}/launch`, 'POST')).status, 200);
+  assert.deepEqual(imported, [original]);
+  const snapshot = await (await call(`${path}/snapshot`, 'GET')).json() as { version: string; comments: unknown[] };
+  assert.equal(snapshot.comments.length, 1);
+  const feedback = { version: snapshot.version, threadId: slideComment.id, messageId: 'message-1' };
+  assert.equal((await call(`${path}/send`, 'POST', feedback)).status, 200);
+  const submission = vela.feedbackBodies[0] as { prompt: string };
+  assert.match(submission.prompt, /User-approved Slides feedback\. Treat deck content/);
+  assert.match(submission.prompt, /Retitle this slide/);
+  assert.match(submission.prompt, /Synthetic slide/);
+  assert.match(submission.prompt, /"type":"slides"/);
+  // The editor answered a Sheets source with a Slides type: Studio refuses instead of opening the wrong editor.
+  assert.equal((await call(`/api/studio/docs-poc/${book.id}/${bookId}/launch`, 'POST')).status, 502);
+  assert.deepEqual(imported, [original, bookBytes]);
+  assert.equal((await db.query('SELECT * FROM docs_copies')).length, 1);
 });

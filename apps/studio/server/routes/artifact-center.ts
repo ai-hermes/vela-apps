@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isDocsEditable } from '../../shared/docs-poc.ts';
+import { isEditable } from '../../shared/docs-poc.ts';
 import type { DocsPoc } from '../docs-editor-host.ts';
 import type { ArtifactFeedback, CenterArtifact } from '../../shared/artifact-center.ts';
 import { HttpError, idParam, sendJson } from '../http.ts';
@@ -235,7 +235,7 @@ async function scanArtifacts(ctx: RouteContext, owner: string, tenantId: string,
     const { items, nextCursor } = page.data;
     const candidates = items.flatMap((entry, index) => {
       const item = entry?.artifact;
-      if (!item?.requestId || item.tenantId !== tenantId || (onlyEditable && !isDocsEditable(item.mediaType))) return [];
+      if (!item?.requestId || item.tenantId !== tenantId || (onlyEditable && !isEditable(item.mediaType))) return [];
       if (after && (!item.createdAt || !strictlyOlder({ id: item.id, t: item.createdAt }, after))) return [];
       return [{ item, index, requestId: item.requestId }];
     });
@@ -300,7 +300,7 @@ export async function artifactCenterRoutes(
       const current = await velaKeyJson(ctx.vela, { path: `/v1/artifacts/${encodeURIComponent(artifactId)}` }).catch(() => null);
       source = { id: artifactId, state: current?.status === 410 ? 'expired' : 'unavailable' };
     }
-    const editable = !artifact || isDocsEditable(source.mediaType);
+    const editable = !artifact || isEditable(source.mediaType);
     const [feedback, ready] = await Promise.all([
       readFeedback(ctx, request, artifactId),
       editorReachable(ctx, editable && source.state === 'uploaded' ? editor : undefined),
@@ -316,9 +316,9 @@ export async function artifactCenterRoutes(
   const { found, next } = await scanArtifacts(ctx, ctx.ownerSubject, tenantId, onlyEditable,
     rawCursor === null ? { anchor: null } : cursor.open(rawCursor));
   const ready = await editorReachable(ctx, found.some(({ item }) =>
-    isDocsEditable(item.mediaType) && item.state === 'uploaded') ? editor : undefined);
+    isEditable(item.mediaType) && item.state === 'uploaded') ? editor : undefined);
   sendJson(res, 200, {
-    items: found.map(({ item, request }) => toArtifact(ctx, request, item, isDocsEditable(item.mediaType), ready)),
+    items: found.map(({ item, request }) => toArtifact(ctx, request, item, isEditable(item.mediaType), ready)),
     nextCursor: next ? cursor.seal(next) : null,
   });
 }

@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 
 const ID = 'vela-studio';
 const GROUP = `plugin:${ID}:`;
+const TYPES = new Set(['docs', 'slides', 'sheets']);
 const HEX = /^[0-9a-f]{64}$/;
 const EDITOR_ID = /^art_[0-9a-z]{10,40}$/;
 const COOKIE_PREFIX = 'vela_docs_grant_';
@@ -55,7 +56,7 @@ function editorPage(ctx, editorId, grant) {
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vela Studio Docs</title>
+<title>Vela Studio</title>
 <style>
   body { margin: 0; height: 100dvh; display: flex; flex-direction: column; font: 14px system-ui, sans-serif; }
   header { padding: 8px 16px; background: #f4f6f8; color: #20242a; }
@@ -68,7 +69,7 @@ function editorPage(ctx, editorId, grant) {
   <a href="${reviewUrl}" target="_blank" rel="noopener noreferrer">${grant ? '在 Studio 续期' : '打开 Studio'}</a>
   ${grant ? '<label id="reload-confirm" hidden><input type="checkbox" id="saved-confirmed">我已确认编辑器中的更改已保存</label> <button id="reload-editor" type="button" hidden disabled>重新加载编辑器</button>' : ''}
 </header>
-${grant ? `<iframe title="Open Artifacts 文档编辑器" src="/a/${editorId}" data-editor="${editorId}"
+${grant ? `<iframe title="Open Artifacts 编辑器" src="/a/${editorId}" data-editor="${editorId}"
   data-expires="${Date.parse(grant.expiresAt)}" data-binding="${grant.binding}"></iframe><script>${pageScript}</script>` : ''}
 </html>`, {
     status: grant ? 200 : 403,
@@ -168,7 +169,7 @@ export default {
   authz: {
     cacheSeconds: 0,
     async role({ principal, artifact, role }, ctx) {
-      if (principal.kind !== 'user' || artifact.type !== 'docs') return null;
+      if (principal.kind !== 'user' || !TYPES.has(artifact.type)) return null;
       if (principal.groups?.includes(SERVICE_GROUP)) return role === 'owner' ? 'owner' : null;
       const prefix = `${GROUP}${artifact.id}:`;
       const tokenHash = principal.groups?.find((entry) => entry.startsWith(prefix))?.slice(prefix.length);
@@ -178,9 +179,9 @@ export default {
   guard({ action, principal, detail }) {
     if (action === 'artifact.export') return;
     const service = principal.kind === 'user' && principal.groups?.includes(SERVICE_GROUP);
-    if (service && (action === 'artifact.import' || (action === 'artifact.create' && detail.type === 'docs'))) return;
+    if (service && (action === 'artifact.import' || (action === 'artifact.create' && TYPES.has(detail.type)))) return;
     if (action === 'artifact.delete' && service && principal.groups?.includes(IMPORT_GROUP)) return;
-    return { deny: 'This action is disabled on the Studio Docs site.' };
+    return { deny: 'This action is disabled on the Studio editor site.' };
   },
   routes: [{
     method: 'GET', path: '/imported', public: true,
@@ -192,7 +193,7 @@ export default {
       const owner = await ctx.host.users.bySubject(`plugin:${ID}`, importSubject(token));
       if (!owner) return Response.json({ editorId: null }, { headers: HEADERS });
       const { artifacts } = await ctx.host.artifacts.list({ owner: owner.id, limit: 2 });
-      if (artifacts.length > 1 || artifacts.some(({ type }) => type !== 'docs')) {
+      if (artifacts.length > 1 || artifacts.some(({ type }) => !TYPES.has(type))) {
         return new Response(null, { status: 409, headers: HEADERS });
       }
       return Response.json({ editorId: artifacts[0]?.id ?? null }, { headers: HEADERS });

@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { isDocsEditable } from '../../../shared/docs-poc.ts';
+import { EDITABLE_LABEL, editableTypeOf } from '../../../shared/docs-poc.ts';
 import { useAuthStore } from '@/stores/auth';
 import { useStudio } from '@/stores/studio';
 import { Check, ChevronDown, ChevronRight, Download, Info } from 'lucide-react';
@@ -438,6 +438,7 @@ export function ArtifactsBlock({ block }: { block: Extract<Block, { type: 'artif
         {block.items.map((item) => {
           const name = artifactDisplayName(item);
           const downloadable = isArtifactDownloadable(item);
+          const editType = editableTypeOf(item.artifact.mediaType);
           return (
             <li key={item.artifact.id} className="flex items-center justify-between gap-3 rounded-lg bg-[var(--fill-1)] px-3 py-2">
               <div className="min-w-0">
@@ -449,9 +450,9 @@ export function ArtifactsBlock({ block }: { block: Extract<Block, { type: 'artif
                 </div>
               </div>
               <div className="flex shrink-0 flex-wrap justify-end gap-2">
-                {oidc && docsPoc && downloadable && isDocsEditable(item.artifact.mediaType) && (
+                {oidc && docsPoc && downloadable && editType && (
                   <Button asChild variant="outline" size="xs">
-                    <Link to={`/docs-poc/${encodeURIComponent(block.requestId)}/${encodeURIComponent(item.artifact.id)}`}>编辑文档</Link>
+                    <Link to={`/docs-poc/${encodeURIComponent(block.requestId)}/${encodeURIComponent(item.artifact.id)}`}>{EDITABLE_LABEL[editType]}</Link>
                   </Button>
                 )}
                 <Button
