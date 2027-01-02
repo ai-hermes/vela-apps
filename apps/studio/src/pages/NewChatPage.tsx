@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import type { PromptTemplate } from '@/data/types';
 import { useChatStore } from '@/stores/chat';
 import { useUiStore } from '@/stores/ui';
+import { NEW_CHAT_KEY, effectiveModel } from '@/data/vela';
 import { Hero } from '@/components/chat/Hero';
 import { PromptComposer } from '@/components/chat/PromptComposer';
 import { TemplateSection } from '@/components/chat/TemplateSection';
@@ -17,9 +18,19 @@ export function NewChatPage() {
   const ready = useChatStore((s) => s.ready);
   const error = useChatStore((s) => s.error);
   const startSession = useChatStore((s) => s.startSession);
+  const ensureModelCatalog = useChatStore((s) => s.ensureModelCatalog);
+  const setSelectedModel = useChatStore((s) => s.setSelectedModel);
   const navigate = useNavigate();
 
   const agent = agents.find((item) => item.id === agentId) ?? agents[0];
+  const catalog = useChatStore((s) => (agent ? s.modelCatalogs[agent.id] : undefined));
+  const rememberedModel = useChatStore((s) => s.selectedModels[NEW_CHAT_KEY]);
+  const models = catalog?.selectable ? catalog.models : [];
+  const selectedModel = effectiveModel(catalog, rememberedModel);
+
+  useEffect(() => {
+    if (agent?.id) void ensureModelCatalog(agent.id);
+  }, [agent?.id, ensureModelCatalog]);
 
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('studio:focus-composer'));
@@ -72,6 +83,9 @@ export function NewChatPage() {
             onSubmit={() => void submit()}
             mode={mode}
             onModeChange={setMode}
+            models={models}
+            selectedModel={selectedModel}
+            onModelChange={(model) => setSelectedModel(NEW_CHAT_KEY, model)}
           />
         </div>
       </div>

@@ -30,6 +30,7 @@ interface FakeRequest {
   promptPreview: string;
   prompt?: string;
   answer?: { text: string };
+  model?: { provider: string; id: string } | null;
 }
 
 /** 内存 Vela 控制面打桩：记录归属并按 aggregateId 响应。 */
@@ -55,8 +56,28 @@ function makeVelaStub(requests: FakeRequest[]) {
       return json(200, { agents: [{ id: 'agent-a', tenantId: 'test-tenant', name: 'Agent A', enabled: true, isDefault: true }] });
     }
 
+    const models = /^\/v1\/agents\/([^/]+)\/models$/.exec(url.pathname);
+    if (models && method === 'GET') {
+      return json(200, {
+        selectable: true,
+        models: [
+          { provider: 'agentgateway', id: 'model-a' },
+          { provider: 'agentgateway', id: 'model-b' },
+        ],
+        default: { provider: 'agentgateway', id: 'model-a' },
+      });
+    }
+
     if (/^\/v1\/agents\/[^/]+\/requests$/.test(url.pathname) && method === 'POST') {
-      const body = JSON.parse((init?.body ? String(init.body) : '{}')) as { prompt: string; aggregateId?: string; requestId?: string };
+      const body = JSON.parse((init?.body ? String(init.body) : '{}')) as {
+        prompt: string;
+        aggregateId?: string;
+        requestId?: string;
+        model?: { provider: string; id: string };
+      };
+      if (body.model?.id === 'forbidden') {
+        return json(400, { error: 'model not allowed' });
+      }
       const id = `vela-req-${(seq += 1)}`;
       const aggregateId = body.aggregateId ?? 'default';
       const record: FakeRequest = {
@@ -66,6 +87,7 @@ function makeVelaStub(requests: FakeRequest[]) {
         status: 'queued',
         promptPreview: body.prompt.slice(0, 20),
         prompt: body.prompt,
+        model: body.model ?? null,
       };
       requests.push(record);
       return json(202, { request: record, created: true });
@@ -171,6 +193,37 @@ describe('OIDC multi-user isolation', { skip: DATABASE_URL ? false : '需要 STU
     const unknown = await request('/api/v1/admin/v1/tenants', { token: 'token-user-1' });
     assert.equal(unknown.status, 404);
     assert.equal(fakeRequests.length, 0);
+  });
+
+  test('BFF exposes the agent model catalog for the composer', async () => {
+    const res = await request('/api/v1/agents/agent-a/models', { token: 'token-user-1' });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.selectable, true);
+    assert.deepEqual(res.body.default, { provider: 'agentgateway', id: 'model-a' });
+    assert.equal(res.body.models.length, 2);
+  });
+
+  test('BFF forwards the selected model and surfaces 400 model errors', async () => {
+    const created = await request('/api/v1/agents/agent-a/requests', {
+      method: 'POST',
+      token: 'token-user-1',
+      csrf: 'csrf-1',
+      body: JSON.stringify({ prompt: 'pick model', model: { provider: 'agentgateway', id: 'model-b' } }),
+    });
+    assert.equal(created.status, 202);
+    assert.deepEqual(created.body.request.model, { provider: 'agentgateway', id: 'model-b' });
+    const submit = calls.filter((call) => call.method === 'POST' && call.path.includes('/requests')).at(-1);
+    assert.ok(submit?.body);
+    assert.deepEqual(JSON.parse(submit.body).model, { provider: 'agentgateway', id: 'model-b' });
+
+    const rejected = await request('/api/v1/agents/agent-a/requests', {
+      method: 'POST',
+      token: 'token-user-1',
+      csrf: 'csrf-1',
+      body: JSON.stringify({ prompt: 'bad model', model: { provider: 'agentgateway', id: 'forbidden' } }),
+    });
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.body.error, 'model not allowed');
   });
 
   test('BFF calls Vela with the server tenant key and never forwards the user cookie', async () => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  effectiveModel,
   artifactDisplayName,
   artifactStateLabel,
   formatArtifactSize,
@@ -8,10 +9,13 @@ import {
   hydrateProducedArtifacts,
   isArtifactDownloadable,
   mergeTools,
+  modelRefLabel,
+  parseModelCatalog,
   pendingBlocks,
   newAggregateId,
   progressBlocks,
   requestToMessages,
+  sameModel,
   sessionFromRequests,
   sessionStatus,
   terminalBlocks,
@@ -235,6 +239,71 @@ test('queued / admitted requests render a pending notice, not a completion', () 
   assert.ok(assistant.role === 'assistant');
   assert.equal(assistant.status, 'streaming');
   assert.equal(assistant.blocks[0].type, 'notice');
+});
+
+test('terminal reply shows the effective model from the Request over answer fields', () => {
+  const requestModel = { provider: 'agentgateway', id: 'gpt-6-astra' };
+  const blocks = terminalBlocks(
+    baseRequest({
+      model: requestModel,
+      answer: { text: '最终答案', provider: 'agentgateway', model: 'gpt-6-astra' },
+    }),
+    [],
+  );
+  const disclaimer = blocks.find((block) => block.type === 'disclaimer');
+  assert.ok(disclaimer?.type === 'disclaimer');
+  assert.ok(disclaimer.text.includes('agentgateway / gpt-6-astra'));
+
+  // 旧响应没有 request.model 时退回 answer.provider / answer.model
+  const legacy = terminalBlocks(
+    baseRequest({ model: null, answer: { text: '旧回答', provider: 'p', model: 'm' } }),
+    [],
+  );
+  const legacyDisclaimer = legacy.find((block) => block.type === 'disclaimer');
+  assert.ok(legacyDisclaimer?.type === 'disclaimer');
+  assert.ok(legacyDisclaimer.text.includes('p / m'));
+});
+
+test('model catalog parsing treats malformed or disabled payloads as not selectable', () => {
+  const model = { provider: 'agentgateway', id: 'gpt-6-astra' };
+  assert.deepEqual(parseModelCatalog(null), { selectable: false, models: [], default: null });
+  assert.deepEqual(parseModelCatalog({ selectable: false, models: [model], default: model }), {
+    selectable: false,
+    models: [],
+    default: null,
+  });
+  assert.deepEqual(parseModelCatalog({ selectable: true, models: [], default: null }), {
+    selectable: false,
+    models: [],
+    default: null,
+  });
+  assert.deepEqual(
+    parseModelCatalog({ selectable: true, models: [model], default: model }),
+    { selectable: true, models: [model], default: model },
+  );
+  // default 不在允许集合内时忽略
+  assert.deepEqual(
+    parseModelCatalog({ selectable: true, models: [model], default: { provider: 'x', id: 'y' } }),
+    { selectable: true, models: [model], default: null },
+  );
+});
+
+test('effectiveModel preselects default and remembers a valid last choice', () => {
+  const a = { provider: 'agentgateway', id: 'model-a' };
+  const b = { provider: 'agentgateway', id: 'model-b' };
+  const stale = { provider: 'agentgateway', id: 'model-gone' };
+  const catalog = { selectable: true, models: [a, b], default: a };
+
+  assert.deepEqual(effectiveModel(catalog, undefined), a);
+  assert.deepEqual(effectiveModel(catalog, b), b);
+  // 记住的模型已不在允许集合时回到默认
+  assert.deepEqual(effectiveModel(catalog, stale), a);
+  assert.equal(effectiveModel({ selectable: false, models: [], default: null }, b), null);
+  assert.equal(effectiveModel(undefined, b), null);
+
+  assert.equal(modelRefLabel(a), 'agentgateway / model-a');
+  assert.equal(sameModel(a, { ...a }), true);
+  assert.equal(sameModel(a, b), false);
 });
 
 test('mergeTools keeps finished tool calls that later snapshots drop', () => {

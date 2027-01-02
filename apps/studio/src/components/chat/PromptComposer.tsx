@@ -1,8 +1,10 @@
 import { useEffect, useRef } from 'react';
-import { Plus, SlidersHorizontal, Square, Zap } from 'lucide-react';
+import { Check, ChevronDown, Plus, SlidersHorizontal, Square, Zap } from 'lucide-react';
+import type { ModelRef } from '@/api/types';
 import { BookIcon, ChartIcon, SendIcon, SparkleIcon } from '@/components/common/studio-icons';
 import { cn } from 'cn';
 import { MODES } from '@/data/options';
+import { modelRefLabel, sameModel } from '@/data/vela';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -22,6 +24,10 @@ interface PromptComposerProps {
   variant?: 'home' | 'session';
   mode: string;
   onModeChange: (mode: string) => void;
+  /** 可选择的模型列表；空/缺省时不展示下拉框（不可选择）。 */
+  models?: ModelRef[];
+  selectedModel?: ModelRef | null;
+  onModelChange?: (model: ModelRef) => void;
   placeholder?: string;
   className?: string;
 }
@@ -48,6 +54,9 @@ export function PromptComposer({
   variant = 'home',
   mode,
   onModeChange,
+  models,
+  selectedModel,
+  onModelChange,
   placeholder = '输入消息…',
   className,
 }: PromptComposerProps) {
@@ -148,6 +157,40 @@ export function PromptComposer({
             </div>
 
             <div className="flex items-center gap-2">
+              {models && models.length > 0 && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="pill"
+                      aria-label="选择模型"
+                      title={selectedModel ? modelRefLabel(selectedModel) : '默认模型'}
+                      className="max-w-[260px]"
+                    >
+                      <span className="truncate">
+                        {selectedModel ? modelRefLabel(selectedModel) : '默认模型'}
+                      </span>
+                      <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-[280px]">
+                    {models.map((model) => (
+                      <DropdownMenuItem
+                        key={`${model.provider}\u0000${model.id}`}
+                        onSelect={() => onModelChange?.(model)}
+                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate">{model.id}</span>
+                          <span className="block truncate text-[12px] leading-[18px] text-muted-foreground">
+                            {model.provider}
+                          </span>
+                        </span>
+                        {sameModel(model, selectedModel) && <Check className="size-4 shrink-0" />}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
               {streaming ? (
                 <Button variant="dark" size="icon-sm" onClick={onStop} aria-label="停止接收" title="停止接收更新，服务端任务继续执行；刷新会话可恢复">
                   <Square className="size-3 fill-current" />

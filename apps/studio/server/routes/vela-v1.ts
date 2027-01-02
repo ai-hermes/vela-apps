@@ -21,7 +21,7 @@ export interface VelaV1Context {
   ownerSubject: string;
 }
 
-const REQUEST_FIELDS = ['prompt', 'aggregateId', 'requestId'] as const;
+const REQUEST_FIELDS = ['prompt', 'aggregateId', 'requestId', 'model'] as const;
 
 interface VelaRequestDetail {
   request: {
@@ -227,11 +227,28 @@ export async function velaV1Routes(
     return true;
   }
 
+  /* ---- 模型目录（active revision 允许集合 + runtime 能力探测） ---- */
+  if (resource === 'agents' && rawId && action === 'models') {
+    if (method !== 'GET') throw new HttpError(405, 'method not allowed');
+    const agentId = idParam(rawId);
+    const result = await velaKeyJson<{ selectable: boolean; models: unknown[]; default: unknown }>(ctx.vela, {
+      path: `/v1/agents/${encodeURIComponent(agentId)}/models`,
+    });
+    if (!result.ok) throw new HttpError(result.status === 404 ? 404 : 502, result.error ?? 'vela request failed');
+    sendJson(res, 200, result.data ?? { selectable: false, models: [], default: null });
+    return true;
+  }
+
   /* ---- 提交请求（归属在这里建立或校验） ---- */
   if (resource === 'agents' && rawId && action === 'requests') {
     if (method !== 'POST') throw new HttpError(405, 'method not allowed');
     const agentId = idParam(rawId);
-    const body = pick<{ prompt: string; aggregateId?: string; requestId?: string }>(
+    const body = pick<{
+      prompt: string;
+      aggregateId?: string;
+      requestId?: string;
+      model?: unknown;
+    }>(
       await readJson(req),
       REQUEST_FIELDS,
     );
@@ -264,12 +281,14 @@ export async function velaV1Routes(
           prompt,
           aggregateId,
           ...(body.requestId !== undefined ? { requestId: body.requestId } : {}),
+          ...(body.model !== undefined ? { model: body.model } : {}),
         },
       },
     );
     if (!result.ok) {
-      // 控制面的 4xx/5xx 原样透出（idempotency conflict 409、invalid 400 等）。
-      throw new HttpError(result.status === 401 || result.status === 403 || result.status === 404 ? result.status : 502, result.error ?? 'vela request failed');
+      // 控制面的 4xx 原样透出（模型拒绝 400、幂等冲突 409 等）；其余按 502。
+      const passthrough = result.status >= 400 && result.status < 500;
+      throw new HttpError(passthrough ? result.status : 502, result.error ?? 'vela request failed');
     }
     sendJson(res, result.status, result.data);
     return true;
