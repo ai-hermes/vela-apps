@@ -42,6 +42,9 @@ class FollowupTest(unittest.TestCase):
     def row(self, query, args=()):
         with database(self.db_path) as db:
             return db.execute(query, args).fetchone()
+    def rows(self, query, args=()):
+        with database(self.db_path) as db:
+            return db.execute(query, args).fetchall()
     def worker(self):
         return Worker(self.db_path, replace(POLICY, automation="full"), self.vela_api, self.git,
                       process_lock, clock=lambda: self.now)
@@ -113,6 +116,46 @@ class FollowupTest(unittest.TestCase):
         request = next(item for item in self.vela_api.requests.values() if item["requestId"] == second)
         self.assertEqual((len(self.git.prs), request["aggregateId"]), (1, self.ticket))
         self.assertEqual(self.git.git("rev-parse", "vela/" + self.ticket + "^").decode().strip(), failed_commit)
+
+    def test_legacy_database_maps_issue_and_pr_followups_to_existing_ticket(self):
+        with database(self.db_path) as db, db:
+            db.execute("DELETE FROM subscription")
+        issue_receipt = self.followup()
+        self.assertEqual((issue_receipt["decision"], issue_receipt["ticket"]), ("followup", self.ticket))
+        pr_receipt = self.followup(48, issue=PR_ISSUE)
+        self.assertEqual((pr_receipt["decision"], pr_receipt["ticket"]), ("followup", self.ticket))
+        with database(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) AS n FROM subscription").fetchone()["n"], 2)
+        self.assertEqual(self.followup(), issue_receipt)
+        self.assertEqual(self.followup(48, issue=PR_ISSUE), pr_receipt)
+        self.assertEqual(self.followup(51)["ticket"], self.ticket)
+        self.assertEqual(self.followup(52, issue=PR_ISSUE)["ticket"], self.ticket)
+        self.assertEqual(self.row("SELECT COUNT(*) AS n FROM ticket")["n"], 1)
+    def test_legacy_ambiguous_issue_routes_to_triage(self):
+        with database(self.db_path) as db, db:
+            db.execute("INSERT INTO trigger_event VALUES (41, 99, 45, 43, 'legacy', 'accepted')")
+            db.execute("INSERT INTO ticket(id, repo_id, comment_id, mandate, prompt) "
+                       "SELECT 's0-legacy', repo_id, 99, mandate, prompt FROM ticket WHERE id=?", (self.ticket,))
+            db.execute("DELETE FROM subscription")
+        self.assertEqual(self.followup(50), {"decision": "needs_triage"})
+        self.assertEqual(self.row("SELECT COUNT(*) AS n FROM ticket")["n"], 2)
+        self.assertEqual(self.row("SELECT COUNT(*) AS n FROM subscription")["n"], 0)
+    def finalize_queued(self, state, merged):
+        self.followup(47)
+        self.followup(48)
+        self.git.prs[1].update(state=state, merged=merged)
+        worker = self.worker()
+        self.assertEqual((worker.step(), worker.step()), (True, False))
+        self.assertEqual([row["status"] for row in self.rows("SELECT status FROM followup ORDER BY rowid")],
+                         ["denied_thread", "denied_thread"])
+        self.assertEqual(self.row("SELECT pr_state FROM ticket WHERE id=?", (self.ticket,))["pr_state"],
+                         "merged" if merged else "closed")
+        self.assertEqual(len(self.vela_api.requests), 1)
+        self.assertEqual(self.followup(49), {"decision": "denied_thread"})
+    def test_merged_pr_finalizes_queued_followups(self):
+        self.finalize_queued("closed", True)
+    def test_closed_pr_finalizes_queued_followups(self):
+        self.finalize_queued("closed", False)
 
 if __name__ == "__main__":
     unittest.main()

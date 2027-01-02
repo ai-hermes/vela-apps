@@ -221,6 +221,17 @@ def accept_comment(db, policy, body, digest):
     repair = candidate_from_command(comment.get("body"))
     subscription = db.execute("SELECT ticket_id FROM subscription WHERE repo_id=? AND number=?",
                               (repo["id"], issue["number"])).fetchone()
+    sub_ticket = subscription["ticket_id"] if subscription else None
+    if subscription is None:
+        matches = [row for row in db.execute(
+            "SELECT id, mandate, pr_number FROM ticket WHERE repo_id=?", (repo["id"],)
+        ).fetchall() if row["pr_number"] == issue["number"]
+            or json_load(row["mandate"]).get("issue_number") == issue["number"]]
+        if len(matches) == 1:
+            sub_ticket = matches[0]["id"]
+            db.execute("INSERT OR IGNORE INTO subscription VALUES (?, ?, ?)", (repo["id"], issue["number"], sub_ticket))
+        elif len(matches) > 1:
+            sub_ticket = False
     sender_ok = (sender.get("type") == author.get("type") == "User" and positive(author.get("id"))
                  and sender["id"] == author["id"] and sender["id"] in policy.requester_ids)
     ticket_id = followup_id = None
@@ -228,8 +239,10 @@ def accept_comment(db, policy, body, digest):
         decision = "denied_sender"
     elif issue.get("state") != "open":
         decision = "denied_thread"
-    elif subscription is not None:
-        ticket_id = subscription["ticket_id"]
+    elif sub_ticket is False:
+        decision = "needs_triage"
+    elif sub_ticket is not None:
+        ticket_id = sub_ticket
         ticket, mandate = load_ticket(db, ticket_id)
         if ticket["pr_state"] in ("closed", "merged"):
             decision = "denied_thread"
@@ -395,7 +408,7 @@ def route_followup(db, policy, vela, github_factory, followup_id):
     if state in ("closed", "merged"):
         with db:
             db.execute("UPDATE ticket SET pr_state=? WHERE id=?", (state, ticket["id"]))
-            db.execute("UPDATE followup SET status='denied_thread', next_run=NULL, error=NULL WHERE id=?", (followup_id,))
+            db.execute("UPDATE followup SET status='denied_thread', next_run=NULL, error=NULL WHERE ticket_id=? AND status IN ('accepted', 'dispatched')", (ticket["id"],))
         return
     latest = db.execute("SELECT commit_sha FROM followup WHERE ticket_id=? AND commit_sha IS NOT NULL ORDER BY rowid DESC LIMIT 1", (ticket["id"],)).fetchone()
     expected = ticket["commit_sha"]
