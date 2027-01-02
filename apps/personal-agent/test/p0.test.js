@@ -17,6 +17,7 @@ const audience = 'vela-personal-memory';
 const clientId = 'personal-app';
 const clientSecret = 'test-oidc-secret';
 const publicUrl = 'http://127.0.0.1:8888';
+const studioToken = 'studio-test-secret-with-at-least-32-bytes';
 
 function deferred() {
   let resolve;
@@ -104,6 +105,7 @@ async function startApp(t, idp, velaUrl, callbackSecret) {
     PERSONAL_ACTOR_ISSUER: `${idp.provider}/actors`, PERSONAL_ACTOR_ATESPACE: actorAtespace, PERSONAL_ACTOR_AUDIENCE: audience,
     VELA_URL: velaUrl, VELA_TENANT_ID: tenantId, VELA_PERSONAL_AGENT_ID: agentId,
     VELA_TENANT_KEY: 'tenant-secret', VELA_ACTOR_LOOKUP_ADMIN_TOKEN: 'admin-secret',
+    PERSONAL_STUDIO_TOKEN: studioToken,
   }, stdio: ['ignore', 'pipe', 'pipe'] });
   let stopped = false;
   const closed = once(child, 'close');
@@ -122,7 +124,7 @@ async function startApp(t, idp, velaUrl, callbackSecret) {
     if (port) resolve(`http://127.0.0.1:${port}`);
   });
   const url = await Promise.race([promise, closed.then(([code]) => { throw new Error(`app exited with ${code}`); })]);
-  return { url, stop, crash: () => stop('SIGKILL') };
+  return { url, issuer: idp.provider, stop, crash: () => stop('SIGKILL') };
 }
 
 async function expect(response, status) {
@@ -157,6 +159,9 @@ const api = (app, user, path, method = 'GET', value) => fetch(`${app.url}/api/${
     ...(value === undefined ? {} : { 'Content-Type': 'application/json' }) },
   body: value === undefined ? undefined : JSON.stringify(value),
 });
+const studioApi = (app, path, subject = 'alice', token = studioToken, method = 'GET') =>
+  fetch(`${app.url}/api/${path}`, { method, headers: { Authorization: `Bearer ${token}`,
+    'X-Studio-Subject': subject, 'X-Studio-Issuer': app.issuer } });
 const mcp = (app, token, method, params, headers, id = 1) => fetch(`${app.url}/mcp`, {
   method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers },
   body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
@@ -455,6 +460,13 @@ test('P0 over HTTP with real PostgreSQL, two server processes and signed identit
     assert.deepEqual(history.map(({ aggregateId }) => aggregateId), [current.aggregateId, oldId]);
     assert.equal(history[0].retiredAt, null);
     assert.ok(history[1].retiredAt);
+    await expect(studioApi(first, 'sessions', 'alice', 'wrong'), 401);
+    await expect(studioApi({ ...first, issuer: 'https://other-issuer.invalid' }, 'sessions'), 401);
+    const studioHistory = (await (await expect(studioApi(first, 'sessions'), 200)).json()).sessions;
+    assert.deepEqual(studioHistory, history);
+    assert.equal((await (await expect(studioApi(first, path(oldId)), 200)).json()).items.length, 3);
+    await expect(studioApi(first, path(oldId), 'bob'), 404);
+    await expect(studioApi(first, path(oldId), 'alice', studioToken, 'POST'), 401);
     const count = submitCalls;
     await expect(api(second, alice, path(oldId), 'POST', submit), 409);
     assert.equal(submitCalls, count);

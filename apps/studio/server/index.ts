@@ -45,7 +45,14 @@ const config = {
   allowAnonWrites: process.env.STUDIO_ALLOW_ANON_WRITES === 'true',
   scheduler: process.env.STUDIO_SCHEDULER !== 'off',
   staticDir: process.env.STUDIO_STATIC_DIR,
+  personalAgentUrl: process.env.PERSONAL_AGENT_URL,
+  personalAgentToken: process.env.PERSONAL_AGENT_STUDIO_TOKEN,
 };
+if (!config.personalAgentUrl !== !config.personalAgentToken ||
+    (config.personalAgentToken !== undefined &&
+     (Buffer.byteLength(config.personalAgentToken) < 32 || Buffer.byteLength(config.personalAgentToken) > 512))) {
+  throw new Error('PERSONAL_AGENT_URL and a 32 to 512 byte PERSONAL_AGENT_STUDIO_TOKEN must be configured together');
+}
 
 const docsPoc = docsPocConfig(process.env);
 const db = await openDb({ connectionString: config.databaseUrl, schema: config.schema });
@@ -72,6 +79,8 @@ const app = createApp({
   requireAuth: config.requireAuth,
   allowAnonWrites: config.allowAnonWrites,
   staticDir: config.staticDir,
+  personalAgentUrl: config.personalAgentUrl,
+  personalAgentToken: config.personalAgentToken,
 });
 
 const server = createServer((req, res) => {

@@ -7,7 +7,7 @@ import { openDb } from '../../server/db.ts';
 import { createApp } from '../../server/app.ts';
 import { allowedIdentity, createOidc, type OidcOptions } from '../../server/oidc.ts';
 
-const options: OidcOptions = {issuer: 'https://identity.example.test/dex', clientId: 'studio', clientSecret: 'test-secret',
+const options: OidcOptions = {issuer: 'https://identity.example.test/dex/', clientId: 'studio', clientSecret: 'test-secret',
   publicUrl: 'https://studio.example.test', tenantId: 'test-tenant', allowedEmails: ['member@example.test'], allowedGroups: ['studio-users']};
 
 test('OIDC access is deny by default and email admission requires verification', () => {
@@ -25,16 +25,22 @@ test('non-loopback plaintext issuer is rejected', () => {
 });
 
 const databaseUrl=process.env.STUDIO_TEST_DATABASE_URL;
-test('OIDC gate: revocable session, CSRF, tenant bridge, admin isolation and callback binding', {skip:!databaseUrl}, async () => {
+test('OIDC gate: trailing-slash issuer, revocable session, CSRF, tenant bridge, admin isolation and callback binding', {skip:!databaseUrl}, async () => {
   const schema=`studio_oidc_test_${Date.now().toString(36)}`;
   const db=await openDb({connectionString:databaseUrl!,schema});
   const oidc=createOidc(db,options);
   let captured: RequestInit | undefined;
-  const fetchImpl=(async (_url: unknown, init?:RequestInit) => {
+  const fetchImpl=(async (url: unknown, init?:RequestInit) => {
     captured=init;
+    if (String(url).startsWith('https://personal.example.test/')) {
+      const listing=String(url)==='https://personal.example.test/api/sessions';
+      return new Response(JSON.stringify(listing ? {sessions:[{aggregateId:'personal-alice',createdAt:'2027-01-01T00:00:00Z',retiredAt:null}]} : {error:'not found'}),
+        {status:listing?200:404,headers:{'content-type':'application/json'}});
+    }
     return new Response(JSON.stringify({agents:[]}),{headers:{'content-type':'application/json'}});
   }) as typeof fetch;
-  const app=createApp({db,oidc,velaBase:'https://vela.example.test',velaKey:'server-only-tenant-key',fetchImpl});
+  const app=createApp({db,oidc,velaBase:'https://vela.example.test',velaKey:'server-only-tenant-key',fetchImpl,
+    personalAgentUrl:'https://personal.example.test',personalAgentToken:'studio-shared-secret-with-32-bytes-minimum'});
   const server=createServer((req,res)=>void app(req,res));
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
   const base=`http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -50,9 +56,17 @@ test('OIDC gate: revocable session, CSRF, tenant bridge, admin isolation and cal
     await db.query('INSERT INTO oidc_sessions(token_hash,subject,issuer,display_name,email,tenant_id,csrf_token,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,now()+interval \'1 hour\')',
       [tokenHash,'user-1',options.issuer,'Member','member@example.test','test-tenant','browser-csrf']);
     const sessionResponse=await request('/api/auth/session',{headers:{cookie}});
-    const session=await sessionResponse.json();assert.equal(session.user.displayName,'Member');assert.equal(session.tenant.tenantId,'test-tenant');assert.equal(session.admin,null);
+    const session=await sessionResponse.json();assert.equal(session.user.displayName,'Member');assert.equal(session.user.issuer,options.issuer);assert.equal(session.tenant.tenantId,'test-tenant');assert.equal(session.admin,null);
     assert.equal(JSON.stringify(session).includes('server-only-tenant-key'),false);
     assert.equal((await request('/api/studio/skills',{headers:{cookie}})).status,200);
+    const personal=await request('/api/studio/personal/sessions',{headers:{cookie}});
+    assert.equal(personal.status,200);
+    assert.equal((await personal.json()).sessions[0].aggregateId,'personal-alice');
+    assert.equal(new Headers(captured?.headers).get('authorization'),'Bearer studio-shared-secret-with-32-bytes-minimum');
+    assert.equal(new Headers(captured?.headers).get('x-studio-subject'),'user-1');
+    assert.equal(new Headers(captured?.headers).get('x-studio-issuer'),options.issuer);
+    assert.equal((await request('/api/studio/personal/sessions/personal-bob/requests',{headers:{cookie}})).status,404);
+    assert.equal((await request('/api/studio/personal/sessions',{method:'POST',headers:{cookie,'x-csrf-token':'browser-csrf',origin:options.publicUrl},body:'{}'})).status,405);
     assert.equal((await request('/api/studio/skills',{method:'POST',headers:{cookie},body:'{}'})).status,403);
     assert.equal((await request('/api/v1/agents/a/requests',{method:'POST',headers:{cookie,'x-csrf-token':'browser-csrf',origin:'https://attacker.example.test'},body:'{}'})).status,403);
     const proxied=await request('/api/v1/agents',{headers:{cookie,authorization:'Bearer attacker-supplied'}});assert.equal(proxied.status,200);

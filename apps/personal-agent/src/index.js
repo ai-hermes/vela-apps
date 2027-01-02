@@ -32,6 +32,7 @@ const options = {
   actorAtespace: required('PERSONAL_ACTOR_ATESPACE'),
   actorAudience: process.env.PERSONAL_ACTOR_AUDIENCE || 'vela-personal-memory',
   callbackSecret: process.env.PERSONAL_VELA_CALLBACK_SECRET,
+  studioToken: process.env.PERSONAL_STUDIO_TOKEN,
 };
 webUrl(actorIssuer, allowLoopback);
 if (!uuidPattern.test(options.agentId) || !aggregatePattern.test(options.actorAtespace) ||
@@ -40,6 +41,10 @@ if (!uuidPattern.test(options.agentId) || !aggregatePattern.test(options.actorAt
 }
 if (options.callbackSecret !== undefined && (!options.callbackSecret || Buffer.byteLength(options.callbackSecret) > 512)) {
   throw new Error('PERSONAL_VELA_CALLBACK_SECRET must be 1 to 512 bytes');
+}
+if (options.studioToken !== undefined &&
+    (Buffer.byteLength(options.studioToken) < 32 || Buffer.byteLength(options.studioToken) > 512)) {
+  throw new Error('PERSONAL_STUDIO_TOKEN must be 32 to 512 bytes');
 }
 const port = Number(process.env.PORT ?? 8080);
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid PORT');
