@@ -166,6 +166,11 @@ sessions (list + request history) through a read-only server-to-server bridge
    python3 apps/studio/deploy/kubernetes/check-personal-agent-prerequisites.py
    ```
 
+   Once the pair is configured, run the repeatable dual-user acceptance script
+   `apps/studio/test/acceptance/personal-agent-isolation.mjs` (live-lab and
+   local-fixture modes; see its header) to verify alice/bob session lists and
+   detail, memory read/write isolation, and cross-user access denial.
+
 ## Third-party configuration / bundle
 
 Studio reads environment-specific configuration at runtime, so nothing has to
