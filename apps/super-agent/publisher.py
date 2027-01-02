@@ -184,8 +184,7 @@ def publish_followup(db, policy, vela, github_factory, followup_id):
         candidate = read_followup_candidate(vela, ticket, followup, mandate, repair)
         pr = github.pr(number)
         verify_ticket_pr(github, ticket, pr, marker)
-        if pr.get("state") != "open":
-            raise Rejected("ticket pull request is not open")
+        if pr.get("state") != "open": raise Rejected("ticket pull request is not open")
         tree = github.tree_for(ticket["commit_sha"])
         plan, text = inspect_plan(github, tree, candidate)
         plan = {"base": json_load(ticket["plan"])["base"], "tree": tree, **plan}
@@ -199,8 +198,7 @@ def publish_followup(db, policy, vela, github_factory, followup_id):
     if branch == previous:
         pr = github.pr(number)
         verify_ticket_pr(github, ticket, pr, marker)
-        if pr.get("state") != "open":
-            raise Rejected("ticket pull request is not open")
+        if pr.get("state") != "open": raise Rejected("ticket pull request is not open")
         github.advance_pr_branch(previous, commit, number)
     elif branch != commit:
         raise Rejected("ticket branch has an unexpected commit")

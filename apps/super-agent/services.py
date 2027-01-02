@@ -142,8 +142,7 @@ class Vela:
         return response["request"]
 
     def input(self, assignment, key, text):
-        return self.api("POST", f"/v1/requests/{assignment}/input",
-                        {"idempotencyKey": key, "kind": "message", "payload": {"text": text, "mode": "followUp"}})
+        return self.api("POST", f"/v1/requests/{assignment}/input", {"idempotencyKey": key, "kind": "message", "payload": {"text": text, "mode": "followUp"}})
 
     def request(self, assignment):
         return self.api("GET", f"/v1/requests/{assignment}")["request"]

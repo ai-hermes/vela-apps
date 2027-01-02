@@ -111,15 +111,13 @@ CREATE TABLE IF NOT EXISTS worker_progress (
     error TEXT
 );
 CREATE TABLE IF NOT EXISTS subscription (
-    repo_id INTEGER NOT NULL, number INTEGER NOT NULL, ticket_id TEXT NOT NULL REFERENCES ticket(id),
-    PRIMARY KEY (repo_id, number)
+    repo_id INTEGER NOT NULL, number INTEGER NOT NULL, ticket_id TEXT NOT NULL REFERENCES ticket(id), PRIMARY KEY (repo_id, number)
 );
 CREATE TABLE IF NOT EXISTS followup (
-    id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES ticket(id),
-    repo_id INTEGER NOT NULL, comment_id INTEGER NOT NULL, repair TEXT NOT NULL, prompt TEXT NOT NULL,
-    input_key TEXT UNIQUE, vela_request_id TEXT, plan TEXT, commit_sha TEXT,
-    status TEXT NOT NULL DEFAULT 'accepted', failures INTEGER NOT NULL DEFAULT 0, next_run REAL, error TEXT,
-    UNIQUE (repo_id, comment_id)
+    id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES ticket(id), repo_id INTEGER NOT NULL,
+    comment_id INTEGER NOT NULL, repair TEXT NOT NULL, prompt TEXT NOT NULL, input_key TEXT UNIQUE,
+    vela_request_id TEXT, plan TEXT, commit_sha TEXT, status TEXT NOT NULL DEFAULT 'accepted',
+    failures INTEGER NOT NULL DEFAULT 0, next_run REAL, error TEXT, UNIQUE (repo_id, comment_id)
 );
 """
 
@@ -186,12 +184,10 @@ def ingest(db, policy, secret, event, guid, signature, raw):
 
 
 def policy_check(policy, mandate, ticket_id):
-    expected = {
-        "version": 1, "operation": "open_or_update_pr", "repository": policy.repository,
-        "repository_id": policy.repository_id, "installation_id": policy.installation_id,
-        "base": policy.base, "publisher_id": policy.publisher_id, "branch": "vela/" + ticket_id,
-    }
-    if any(mandate.get(key) != value for key, value in expected.items()) or mandate["sender_id"] not in policy.requester_ids:
+    expected = {"version": 1, "operation": "open_or_update_pr", "repository": policy.repository,
+                "repository_id": policy.repository_id, "installation_id": policy.installation_id,
+                "base": policy.base, "publisher_id": policy.publisher_id, "branch": "vela/" + ticket_id}
+    if any(mandate.get(k) != v for k, v in expected.items()) or mandate["sender_id"] not in policy.requester_ids:
         raise Rejected("ticket Mandate differs from current publisher policy")
 
 
@@ -350,9 +346,8 @@ def load_followup(db, followup_id):
     ticket, mandate = load_ticket(db, followup["ticket_id"])
     repair = json_load(followup["repair"])
     if (not isinstance(repair, dict) or set(repair) != {"path", "old", "new"}
-            or not all(isinstance(repair[k], str) for k in repair)
-            or not re.fullmatch(DOCUMENT, repair["path"]) or not re.fullmatch(RELATIVE, repair["old"])
-            or not re.fullmatch(RELATIVE, repair["new"]) or repair["old"] == repair["new"]):
+            or not all(isinstance(repair.get(k), str) and re.fullmatch(p, repair[k])
+                       for k, p in (("path", DOCUMENT), ("old", RELATIVE), ("new", RELATIVE))) or repair["old"] == repair["new"]):
         raise Rejected("follow-up repair exceeds the Mandate")
     return followup, ticket, mandate, repair
 
@@ -385,13 +380,22 @@ def read_followup_candidate(vela, ticket, followup, mandate, repair):
     return candidate_from_answer(request, repair)
 
 
-def route_followup(db, policy, vela, followup_id):
+def route_followup(db, policy, vela, github_factory, followup_id):
     followup, ticket, mandate, repair = load_followup(db, followup_id)
     policy_check(policy, mandate, ticket["id"])
-    vela.check_binding(mandate)
-    vela.check_dedicated()
+    vela.check_binding(mandate); vela.check_dedicated()
     if not ticket["assignment_id"] or not ticket["pr_number"]:
         raise Rejected("ticket has no published Vela assignment and pull request")
+    github = github_factory(mandate)
+    github.check_repository()
+    pr = github.pr(ticket["pr_number"])
+    github.verify_pr(pr, ticket["commit_sha"], f"<!-- vela-ticket:{ticket['id']} -->")
+    state = "merged" if pr.get("merged") is True else pr["state"]
+    if state in ("closed", "merged"):
+        with db:
+            db.execute("UPDATE ticket SET pr_state=? WHERE id=?", (state, ticket["id"]))
+            db.execute("UPDATE followup SET status='denied_thread', next_run=NULL, error=NULL WHERE id=?", (followup_id,))
+        return
     request = vela.request(ticket["assignment_id"])
     assignment_id = verify_assignment(request, ticket["id"], mandate)
     if request.get("status") in ("queued", "admitted"):
